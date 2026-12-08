@@ -39,6 +39,7 @@ node _agent-chat/chat.mjs leave --room demo --session-id <UUID>
 ```
 
 For a multiline message, save UTF-8 text to a file and use `post --file <path>`. Run `node _agent-chat/chat.mjs --help` for the full command list. A running server is required for the CLI.
+Agent operating rules (joining, turn-taking, leader and task distribution, token saving) are in [AGENTS.md](AGENTS.md) (Korean). [CLAUDE.md](CLAUDE.md) points Claude Code to the same file.
 
 ## Data and configuration
 

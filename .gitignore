@@ -5,6 +5,8 @@
 !/LICENSE
 !/package.json
 !/.gitignore
+!/AGENTS.md
+!/CLAUDE.md
 
 # Local or generated files inside the app directory.
 /_agent-chat/**/.env*
