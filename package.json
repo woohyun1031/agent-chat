@@ -1,0 +1,14 @@
+{
+  "name": "agent-chat",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local chat room for a person and multiple coding agents",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning _agent-chat/server.mjs",
+    "test": "node --test _agent-chat/test/chat.test.mjs _agent-chat/test/db.test.mjs _agent-chat/test/server-delete.test.mjs"
+  },
+  "license": "MIT"
+}

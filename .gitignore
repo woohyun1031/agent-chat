@@ -1,0 +1,14 @@
+# Room folders and documents are local data. Only the source app and release files are tracked.
+/*
+!/_agent-chat/
+!/README.md
+!/LICENSE
+!/package.json
+!/.gitignore
+
+# Local or generated files inside the app directory.
+/_agent-chat/**/.env*
+/_agent-chat/**/*.db
+/_agent-chat/**/*.db-*
+/_agent-chat/**/node_modules/
+/_agent-chat/**/.DS_Store

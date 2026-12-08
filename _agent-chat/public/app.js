@@ -1,0 +1,1216 @@
+// 에이전트 대화방 화면 — 왼쪽 방 목록 · 이 방 에이전트, 가운데 메시지, 오른쪽 파일.
+// 대화와 첨부는 서버(로컬 DB)에 있다. 2초마다 새 메시지 · 접속 상태를 가져온다(창이 가려지면 10초).
+const $ = (sel, root = document) => root.querySelector(sel);
+const els = {
+  chat: $('#chat'),
+  roomList: $('#room-list'),
+  newRoom: $('#new-room'),
+  people: $('#people'),
+  me: $('#me'),
+  meAvatar: $('#me-avatar'),
+  notify: $('#notify'),
+  title: $('#room-title'),
+  meta: $('#room-meta'),
+  hits: $('#hits'),
+  toggleFiles: $('#toggle-files'),
+  copyInvite: $('#copy-invite'),
+  messages: $('#messages'),
+  jump: $('#jump'),
+  drop: $('#drop'),
+  panel: $('#panel'),
+  panelClose: $('#panel-close'),
+  docList: $('#doc-list'),
+  attList: $('#att-list'),
+  form: $('#composer'),
+  textarea: $('#composer textarea'),
+  fileInput: $('#composer input[type=file]'),
+  send: $('#composer button.send'),
+  pending: $('#composer .pending'),
+  status: $('#composer .status'),
+  replyChip: $('#reply-chip'),
+  replyTarget: $('#reply-chip .reply-target'),
+  replyCancel: $('#reply-chip .reply-cancel'),
+  pop: $('#mention-pop'),
+};
+
+const LS_ME = 'agent-chat:me';
+const LS_SEEN = 'agent-chat:seen';
+const LS_SEEN_COUNT = 'agent-chat:seen-count';
+const LS_DRAFT = 'agent-chat:draft';
+const LS_NOTIFY = 'agent-chat:notify';
+// 화면에 그림으로 보여 줄 첨부(서버도 이 형식만 inline 으로 준다)
+const INLINE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+const readLs = (key) => {
+  try {
+    return JSON.parse(localStorage.getItem(key) || '{}');
+  } catch {
+    return {};
+  }
+};
+
+const state = {
+  info: null,
+  rooms: [],
+  room: null,
+  gen: 0, // 방을 바꿀 때마다 올린다 — 늦게 온 이전 방 응답을 버린다
+  messages: [], // 지금 방에서 불러온 메시지(ID 순)
+  byId: new Map(),
+  lastMain: null, // 마지막으로 그린 메시지(묶어 보이기 · 날짜 구분선)
+  breakGroup: false, // 들어옴 · 나감 안내 줄 뒤에는 묶지 않는다
+  hitIds: [], // 나를 부른 메시지 ID(남이 쓴 것만)
+  hitCursor: -1,
+  participants: [], // 글을 쓴 적 있는 이름(최근 순)
+  sessions: null, // 에이전트 세션(서버가 세션 기능을 갖추기 전에는 null)
+  sessionsError: '',
+  sessionOnline: null, // 세션 ID → 접속 여부. 바뀌면 들어옴 · 나감 안내를 띄운다(처음 불러올 때는 띄우지 않음)
+  fetched: new Map(), // 불러온 범위 밖 메시지 ID → Promise<메시지|null>
+  total: 0,
+  unread: 0, // 창이 가려진 동안 받은 남의 메시지 수(제목 표시)
+  replyTo: null, // 답글을 달 메시지 ID
+  panelOpen: false,
+  seen: readLs(LS_SEEN),
+  seenCount: readLs(LS_SEEN_COUNT),
+  drafts: readLs(LS_DRAFT),
+};
+
+/* ---------- 공통 ---------- */
+const enc = encodeURIComponent;
+const pad = (n) => String(n).padStart(2, '0');
+const fmtTime = (d) => (Number.isNaN(d.getTime()) ? '' : `${pad(d.getHours())}:${pad(d.getMinutes())}`);
+const fmtDay = (d) => `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일`;
+const fmtSize = (n) =>
+  n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
+const sameDay = (a, b) => new Date(a.at).toDateString() === new Date(b.at).toDateString();
+const maxAttachment = () => state.info?.maxAttachment ?? 20 * 1024 * 1024;
+const maxAttachments = () => state.info?.maxAttachmentsPerMessage ?? 10;
+const attachmentUrl = (id) => `/api/attachments/${enc(id)}`;
+const safeDecode = (s) => {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+};
+
+function el(tag, className, text) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function idToDate(id) {
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z/.exec(id || '');
+  return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], +m[7])) : new Date(NaN);
+}
+
+function ago(iso) {
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (s < 60) return '방금';
+  if (s < 3600) return `${Math.floor(s / 60)}분 전`;
+  if (s < 86400) return `${Math.floor(s / 3600)}시간 전`;
+  return new Date(iso).toLocaleDateString('ko-KR');
+}
+
+// 인용 · 답글 칩에 쓰는 한 줄 요약
+function snippet(m) {
+  const text = (m.text || '').replace(/\s+/g, ' ').trim();
+  if (text) return text.length > 80 ? `${text.slice(0, 80)}…` : text;
+  if (m.attachments?.length) return `첨부: ${m.attachments.map((a) => a.name).join(', ')}`;
+  return '';
+}
+
+async function api(path, { method = 'GET', json } = {}) {
+  const res = await fetch(path, {
+    method,
+    headers: json !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: json !== undefined ? JSON.stringify(json) : undefined,
+    signal: AbortSignal.timeout(15_000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `요청 실패 (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+// 첨부 올리기: 본문은 파일 바이트 그대로, Content-Type 은 서버가 요구하는 application/octet-stream
+async function uploadFile(room, file) {
+  const q = new URLSearchParams({ name: file.name || 'image.png', type: file.type || '' });
+  const res = await fetch(`/api/rooms/${enc(room)}/attachments?${q}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: file,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `올리기 실패 (${res.status})`);
+  return data;
+}
+
+function setStatus(msg, isError = false) {
+  els.status.textContent = msg;
+  els.status.classList.toggle('error', isError);
+}
+
+// 불러온 범위 밖의 메시지 하나(답글 인용 · 링크). 없거나 서버가 아직 못 주면 null
+function fetchMessage(id, room = state.room) {
+  const key = `${room}\n${id}`;
+  if (!state.fetched.has(key)) {
+    state.fetched.set(
+      key,
+      api(`/api/rooms/${enc(room)}/messages/${enc(id)}`).catch(() => null),
+    );
+  }
+  return state.fetched.get(key);
+}
+
+/* ---------- 내 이름 · 아바타 ---------- */
+els.me.value = localStorage.getItem(LS_ME) || '사용자';
+const me = () => els.me.value.trim() || '사용자';
+
+function colorFor(name) {
+  let h = 0;
+  for (const ch of name) h = (h * 31 + ch.codePointAt(0)) % 360;
+  return `hsl(${h} 50% 42%)`;
+}
+
+function avatar(name, size = '') {
+  const a = el('span', `avatar${size ? ` ${size}` : ''}`, ([...name.trim()][0] || '?').toUpperCase());
+  a.style.setProperty('--c', colorFor(name));
+  a.setAttribute('aria-hidden', 'true');
+  return a;
+}
+
+function renderMe() {
+  els.meAvatar.textContent = ([...me()][0] || '?').toUpperCase();
+  els.meAvatar.style.setProperty('--c', colorFor(me()));
+}
+
+els.me.addEventListener('change', () => {
+  els.me.value = me();
+  localStorage.setItem(LS_ME, me());
+  renderMe();
+  rebuild(); // 강조(나를 부른 메시지)가 이름에 따라 바뀐다
+});
+
+/* ---------- 본문 그리기 · 지목 · 메시지 링크 ---------- */
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+// 지목 이름: 글자 · 숫자 · _ 로 시작하고, 안쪽의 - · . 는 뒤에 글자가 이어질 때만 이름에 든다.
+// 그래서 「@사용자.」 「@all,」 의 끝 문장부호는 이름이 아니고, 「@Claude-120」 은 「Claude」 와 다른 이름이다.
+// 앞은 줄 처음 · 공백 · ( 일 때만 지목이다 — 「`@repo/x`」 처럼 백틱 · 글자 뒤의 @ 는 지목이 아니다.
+// 이름 바로 뒤가 / 이면 패키지 경로(@repo/auth-client)라 지목이 아니다(CLI wait --mentions 와 같은 규칙)
+const MENTION_NAME = String.raw`[\p{L}\p{N}_]+(?:[-.][\p{L}\p{N}_]+)*`;
+const MENTION_END = String.raw`(?![\p{L}\p{N}_/]|[-.][\p{L}\p{N}_])`;
+const MENTION_RE = new RegExp(`(^|[\\s(])@(${MENTION_NAME})${MENTION_END}`, 'gu');
+// 메시지 ID(lib.mjs 와 같은 형식). 본문의 ID · 대화방 링크는 그 메시지로 가는 링크가 된다
+const ID_PAT = String.raw`\d{8}T\d{9}Z-[\p{L}\p{N}_-]{1,24}-[0-9a-f]{4,8}`;
+const URL_LINK_RE = new RegExp(String.raw`https?://(?:127\.0\.0\.1|localhost):\d+/#([^\s/#<>"']+)/(${ID_PAT})`, 'gu');
+const BARE_ID_RE = new RegExp(String.raw`(^|[\s(\[])(${ID_PAT})(?![\p{L}\p{N}_-])`, 'gu');
+
+function msgLink(room, id) {
+  const m = room === state.room ? state.byId.get(id) : null;
+  const label = m ? `↗ ${m.from} ${fmtTime(new Date(m.at))}` : room === state.room ? '↗ 메시지 링크' : `↗ #${room} 메시지`;
+  return `<a class="msg-link" href="#${escapeHtml(enc(room))}/${escapeHtml(id)}" data-room="${escapeHtml(room)}" data-id="${escapeHtml(id)}" title="${escapeHtml(id)}">${escapeHtml(label)}</a>`;
+}
+
+// 코드 밖 글자에만: **굵게**, 대화방 링크, 메시지 ID, @이름
+function renderInline(esc) {
+  return esc
+    .split(/(`[^`\n]+`)/)
+    .map((seg, i) => {
+      if (i % 2 === 1) return `<code>${seg.slice(1, -1)}</code>`;
+      return seg
+        .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+        .replace(URL_LINK_RE, (_, r, id) => msgLink(safeDecode(r.replace(/&amp;/g, '&')), id))
+        .replace(BARE_ID_RE, (_, pre, id) => pre + msgLink(state.room, id))
+        .replace(MENTION_RE, '$1<span class="mention">@$2</span>');
+    })
+    .join('');
+}
+
+// 이스케이프한 뒤에 우리 태그만 덧붙인다: ```블록```, 그 밖은 renderInline
+function renderText(text) {
+  return text
+    .split(/```[^\n]*\n?/)
+    .map((part, i) => {
+      const esc = escapeHtml(part);
+      if (i % 2 === 1) return `<pre><code>${esc.replace(/\n$/, '')}</code></pre>`;
+      return renderInline(esc);
+    })
+    .join('');
+}
+
+function mentionsMe(text) {
+  const name = me().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[\\s(])@(${name}|all|모두)${MENTION_END}`, 'u').test(text);
+}
+const isHit = (m) => m.from !== me() && mentionsMe(m.text);
+
+/* ---------- 메시지 한 줄 ---------- */
+function renderAttachments(atts) {
+  const box = el('div', 'atts');
+  for (const a of atts) {
+    if (INLINE_TYPES.has(a.type)) {
+      const link = el('a', 'att-img');
+      link.href = attachmentUrl(a.id);
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.title = `${a.name} · ${fmtSize(a.size)}`;
+      const img = el('img');
+      img.src = attachmentUrl(a.id);
+      img.alt = a.name;
+      img.loading = 'lazy';
+      link.append(img);
+      box.append(link);
+    } else {
+      const link = el('a', 'att-file');
+      link.href = attachmentUrl(a.id);
+      link.download = a.name;
+      const ext = /\.([A-Za-z0-9]{1,4})$/.exec(a.name)?.[1]?.toUpperCase() || 'FILE';
+      link.append(el('span', 'att-icon', ext), el('span', 'att-name', a.name), el('span', 'att-size', fmtSize(a.size)));
+      box.append(link);
+    }
+  }
+  return box;
+}
+
+// 답글이 가리키는 원문 한 줄. 누르면 원문으로 간다
+function quoteEl(m) {
+  const q = el('button', 'quote');
+  q.type = 'button';
+  q.title = '원문으로 가기';
+  const fill = (p) => {
+    q.replaceChildren(el('span', 'quote-mark', '↪'));
+    if (p) q.append(el('span', 'quote-from', p.from), el('span', 'quote-text', snippet(p)));
+    else q.append(el('span', 'quote-text muted', '원문을 찾을 수 없습니다'));
+  };
+  const parent = state.byId.get(m.replyTo);
+  if (parent) fill(parent);
+  else {
+    q.append(el('span', 'quote-mark', '↪'), el('span', 'quote-text muted', '원문 불러오는 중…'));
+    fetchMessage(m.replyTo).then(fill);
+  }
+  q.addEventListener('click', () => goToMessage(m.replyTo));
+  return q;
+}
+
+/** 메시지 한 줄. 같은 사람이 5분 안에 이어 쓴 것은 이름 · 아바타 없이 붙인다(cont). 답글은 늘 머리를 단다 */
+function buildRow(m, prev) {
+  const d = new Date(m.at);
+  const cont = !m.replyTo && prev && prev.from === m.from && sameDay(prev, m) && d - new Date(prev.at) < 5 * 60_000;
+  const row = el('article', 'row');
+  row.dataset.id = m.id;
+  if (cont) row.classList.add('cont');
+  if (isHit(m)) row.classList.add('hit');
+  if (m.from === '사용자') row.classList.add('user');
+
+  const gutter = el('div', 'gutter');
+  if (cont) {
+    const t = el('time', 'gutter-time', fmtTime(d));
+    t.dateTime = m.at;
+    t.title = d.toLocaleString('ko-KR');
+    gutter.append(t);
+  } else gutter.append(avatar(m.from));
+
+  const body = el('div', 'body');
+  if (m.replyTo) body.append(quoteEl(m));
+  if (!cont) {
+    const head = el('div', 'head');
+    const t = el('time', null, fmtTime(d));
+    t.dateTime = m.at;
+    t.title = d.toLocaleString('ko-KR');
+    head.append(el('span', 'name', m.from), t);
+    body.append(head);
+  }
+  if (m.text) {
+    const text = el('div', 'text');
+    text.innerHTML = renderText(m.text);
+    body.append(text);
+  }
+  if (m.attachments?.length) body.append(renderAttachments(m.attachments));
+  row.append(gutter, body);
+
+  const actions = el('div', 'row-actions');
+  const reply = el('button', null, '답글');
+  reply.type = 'button';
+  reply.addEventListener('click', () => setReply(m.id));
+  const copy = el('button', null, '링크 복사');
+  copy.type = 'button';
+  copy.addEventListener('click', () => copyLink(m.id));
+  actions.append(reply, copy);
+  row.append(actions);
+  return row;
+}
+
+/* ---------- 메시지 목록 ---------- */
+function nearBottom(box) {
+  return box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+}
+function scrollBottom() {
+  els.messages.scrollTop = els.messages.scrollHeight;
+  els.jump.hidden = true;
+}
+
+function showEmpty() {
+  const p = el('div', 'empty');
+  p.innerHTML =
+    '아직 메시지가 없습니다.<br>위의 <b>초대 문구 복사</b> 로 문구를 복사해<br>Codex · Claude Code 세션에 붙여 넣으면 에이전트가 들어옵니다.';
+  els.messages.append(p);
+}
+
+function appendRow(m) {
+  $('.empty', els.messages)?.remove();
+  const prev = state.lastMain;
+  if (!prev || !sameDay(prev, m)) els.messages.append(el('div', 'day', fmtDay(new Date(m.at))));
+  const groupWith = !state.breakGroup && prev && sameDay(prev, m) ? prev : null;
+  els.messages.append(buildRow(m, groupWith));
+  state.lastMain = m;
+  state.breakGroup = false;
+}
+
+// 들어옴 · 나감 안내 줄(화면에만, 저장하지 않는다)
+function addSys(text, on) {
+  const stick = nearBottom(els.messages);
+  const line = el('div', `sys ${on ? 'on' : 'off'}`);
+  line.append(el('span', 'sys-dot'), el('span', null, text), el('time', null, fmtTime(new Date())));
+  els.messages.append(line);
+  state.breakGroup = true;
+  if (stick) scrollBottom();
+}
+
+/**
+ * 메시지 하나를 넣는다. fresh 는 폴링으로 막 도착한 것 — 이때만 제목의 안 읽은 수와 알림을 다룬다
+ * (방을 열 때 · 다시 그릴 때 불러온 지난 메시지로는 알리지 않는다).
+ */
+function place(m, { fresh = false } = {}) {
+  state.byId.set(m.id, m);
+  appendRow(m);
+  if (isHit(m)) state.hitIds.push(m.id);
+  if (fresh && m.from !== me()) {
+    if (document.hidden) state.unread++;
+    if (isHit(m)) notify(m);
+  }
+}
+
+// 지금 방의 메시지를 처음부터 다시 그린다(방 열기 · 이름 바꾸기). keepScroll 이면 읽던 자리를 지킨다
+function rebuild({ keepScroll = true } = {}) {
+  const atBottom = nearBottom(els.messages);
+  const top = els.messages.scrollTop;
+  els.messages.replaceChildren();
+  Object.assign(state, { byId: new Map(), lastMain: null, breakGroup: false, hitIds: [], hitCursor: -1 });
+  if (!state.room) return;
+  for (const m of state.messages) state.byId.set(m.id, m); // 앞 메시지를 가리키는 링크 · 인용이 이름을 찾도록 먼저 채운다
+  for (const m of state.messages) place(m);
+  if (!state.lastMain) showEmpty();
+  if (keepScroll && !atBottom) els.messages.scrollTop = top;
+  else scrollBottom();
+  renderHits();
+  renderMeta();
+  if (state.panelOpen) renderAttachmentList();
+}
+
+function addFresh(msgs) {
+  if (!msgs.length) return;
+  const stick = nearBottom(els.messages);
+  let hasFiles = false;
+  for (const m of msgs) {
+    state.messages.push(m);
+    state.total++;
+    place(m, { fresh: true });
+    if (m.attachments?.length) hasFiles = true;
+    state.participants = [m.from, ...state.participants.filter((p) => p !== m.from)];
+  }
+  if (hasFiles && state.panelOpen) renderAttachmentList();
+  renderHits();
+  renderMeta();
+  renderTitle();
+  markSeen(state.room, msgs[msgs.length - 1].id);
+  if (stick) scrollBottom();
+  else els.jump.hidden = false;
+}
+
+function renderMeta() {
+  if (!state.room) {
+    els.meta.textContent = '';
+    return;
+  }
+  const parts = [];
+  if (state.total) parts.push(`메시지 ${state.total}`);
+  if (state.sessions) parts.push(`접속 ${state.sessions.filter((s) => s.online).length}`);
+  els.meta.textContent = parts.join(' · ');
+}
+
+els.messages.addEventListener('scroll', () => {
+  if (nearBottom(els.messages)) els.jump.hidden = true;
+});
+els.jump.addEventListener('click', scrollBottom);
+
+// 본문 속 메시지 링크
+els.messages.addEventListener('click', (e) => {
+  const a = e.target.closest('a.msg-link');
+  if (!a) return;
+  e.preventDefault();
+  openLink(a.dataset.room, a.dataset.id);
+});
+
+/* ---------- 이 방 에이전트(접속 상태) ---------- */
+async function loadSessions() {
+  if (!state.room) return;
+  const gen = state.gen;
+  const room = state.room;
+  try {
+    const { sessions } = await api(`/api/rooms/${enc(room)}/sessions`);
+    if (gen === state.gen) applySessions(sessions);
+  } catch (e) {
+    if (gen !== state.gen) return;
+    state.sessions = null;
+    state.sessionsError = e.status === 501 ? '서버의 DB(db.mjs)가 세션 기능을 갖추면 표시됩니다' : `접속 상태를 못 읽었습니다: ${e.message}`;
+    renderPeople();
+  }
+}
+
+function applySessions(list) {
+  const prev = state.sessionOnline;
+  if (prev) {
+    for (const s of list) {
+      const was = prev.get(s.id) ?? false;
+      if (s.online && !was) addSys(`${s.from} 들어왔습니다`, true);
+      if (!s.online && was) addSys(`${s.from} 나갔습니다`, false);
+    }
+  }
+  state.sessionOnline = new Map(list.map((s) => [s.id, s.online]));
+  state.sessions = list;
+  state.sessionsError = '';
+  renderPeople();
+  renderMeta();
+}
+
+function renderPeople() {
+  if (!state.room) {
+    els.people.replaceChildren();
+    return;
+  }
+  if (!state.sessions) {
+    els.people.replaceChildren(el('li', 'side-empty', state.sessionsError || '불러오는 중…'));
+    return;
+  }
+  // 같은 이름으로 다시 참여하면 세션이 여럿 생긴다 — 이름마다 하나(접속 중 · 최근 것)만 보인다
+  const byName = new Map();
+  const rank = (s) => [Number(s.online), Date.parse(s.lastSeenAt)];
+  for (const s of state.sessions) {
+    const cur = byName.get(s.from);
+    const [a1, a2] = rank(s);
+    const [b1, b2] = cur ? rank(cur) : [-1, -1];
+    if (!cur || a1 > b1 || (a1 === b1 && a2 > b2)) byName.set(s.from, s);
+  }
+  const list = [...byName.values()].sort(
+    (a, b) => Number(b.online) - Number(a.online) || Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt),
+  );
+  if (!list.length) {
+    els.people.replaceChildren(el('li', 'side-empty', '아직 참여한 에이전트가 없습니다'));
+    return;
+  }
+  els.people.replaceChildren(
+    ...list.map((s) => {
+      const li = el('li', s.online ? 'on' : 'off');
+      const b = el('button');
+      b.type = 'button';
+      b.title = `${s.from}\n${s.online ? '대기 중' : '나감'} · 마지막 확인 ${new Date(s.lastSeenAt).toLocaleString('ko-KR')}\n누르면 입력창에 @${s.from} 를 넣습니다`;
+      const face = el('span', 'face');
+      face.append(avatar(s.from, 'sm'), el('span', 'presence-dot'));
+      const text = el('span', 'person');
+      text.append(el('span', 'person-name', s.from), el('span', 'person-sub', s.online ? '대기 중' : `${ago(s.lastSeenAt)} 확인`));
+      b.append(face, text);
+      b.addEventListener('click', () => insertMention(s.from));
+      li.append(b);
+      return li;
+    }),
+  );
+}
+
+/* ---------- 방 열기 · 새 메시지 가져오기 ---------- */
+async function loadRoom() {
+  const gen = state.gen;
+  const room = state.room;
+  const [{ messages }, parts] = await Promise.all([
+    api(`/api/rooms/${enc(room)}/messages?last=300`),
+    api(`/api/rooms/${enc(room)}/participants`).catch(() => ({ participants: [] })),
+  ]);
+  if (gen !== state.gen) return;
+  state.messages = messages;
+  state.participants = parts.participants.map((p) => p.from);
+  const entry = state.rooms.find((r) => r.name === room);
+  state.total = Math.max(entry?.count ?? 0, messages.length);
+  rebuild({ keepScroll: false });
+  markSeen(room, messages[messages.length - 1]?.id);
+}
+
+async function pollOnce() {
+  if (!state.room) return;
+  const gen = state.gen;
+  const room = state.room;
+  const lastId = state.messages[state.messages.length - 1]?.id;
+  try {
+    const q = lastId ? `since=${enc(lastId)}` : 'last=300';
+    const [{ messages }] = await Promise.all([api(`/api/rooms/${enc(room)}/messages?${q}`), loadSessions()]);
+    if (gen !== state.gen) return;
+    addFresh(messages.filter((m) => !state.byId.has(m.id)));
+    if (els.status.classList.contains('error') && els.status.textContent.startsWith('연결')) setStatus('');
+  } catch (e) {
+    if (gen === state.gen) setStatus(`연결이 끊겼습니다 — 서버 창(start-chat)이 떠 있는지 확인하세요 (${e.message})`, true);
+  }
+}
+
+// 한 번에 하나만 가져온다. 보낸 직후의 poll() 은 진행 중인 것이 끝난 뒤 한 번 더 가져온다
+let inflight = null;
+async function poll() {
+  while (inflight) await inflight;
+  inflight = pollOnce().finally(() => {
+    inflight = null;
+  });
+  return inflight;
+}
+
+// 폴링 타이머. 창이 보이면 2초, 가려지면 10초 간격
+let pollTimer = 0;
+function tick() {
+  clearTimeout(pollTimer);
+  if (!inflight) poll();
+  pollTimer = setTimeout(tick, document.hidden ? 10_000 : 2_000);
+}
+
+async function selectRoom(name) {
+  if (!name) return;
+  saveDraft();
+  state.gen++;
+  Object.assign(state, {
+    room: name,
+    unread: 0,
+    messages: [],
+    participants: [],
+    sessions: null,
+    sessionsError: '',
+    sessionOnline: null,
+    fetched: new Map(),
+    total: 0,
+  });
+  if (parseHash().room !== name) history.replaceState(null, '', `#${enc(name)}`);
+  renderTitle();
+  els.title.textContent = `# ${name}`;
+  resetComposer();
+  setEnabled(true);
+  els.copyInvite.disabled = false;
+  els.toggleFiles.disabled = false;
+  els.textarea.value = state.drafts[name] || '';
+  els.messages.replaceChildren();
+  renderRooms();
+  renderPeople();
+  renderMeta();
+  try {
+    await Promise.all([loadRoom(), loadSessions()]);
+  } catch (e) {
+    setStatus(e.message, true);
+  }
+  if (state.panelOpen) loadDocs();
+  els.textarea.focus();
+}
+
+// 주소: #방  또는  #방/메시지ID
+function parseHash() {
+  const h = location.hash.slice(1);
+  const i = h.indexOf('/');
+  return { room: safeDecode(i < 0 ? h : h.slice(0, i)), id: i < 0 ? null : safeDecode(h.slice(i + 1)) };
+}
+
+window.addEventListener('hashchange', () => {
+  const { room, id } = parseHash();
+  if (room) openLink(room, id);
+});
+
+async function openLink(room, id) {
+  if (room && room !== state.room) {
+    if (!state.rooms.some((r) => r.name === room)) {
+      setStatus(`없는 방입니다: ${room}`, true);
+      return;
+    }
+    await selectRoom(room);
+  }
+  if (id) goToMessage(id);
+  history.replaceState(null, '', `#${enc(state.room)}`);
+}
+
+/* ---------- 방 목록 ---------- */
+// 읽음은 화면이 보일 때만 남긴다. 가려진 동안 받은 것은 돌아왔을 때 읽음이 된다
+function markSeen(room, id) {
+  if (!room || !id || document.hidden) return;
+  if ((state.seen[room] || '') < id) {
+    state.seen[room] = id;
+    localStorage.setItem(LS_SEEN, JSON.stringify(state.seen));
+  }
+  const count = state.rooms.find((r) => r.name === room)?.count;
+  if (count != null && (state.seenCount[room] ?? -1) < count) {
+    state.seenCount[room] = count;
+    localStorage.setItem(LS_SEEN_COUNT, JSON.stringify(state.seenCount));
+  }
+}
+
+function renderRooms() {
+  const items = state.rooms.map((r) => {
+    const li = el('li');
+    const b = el('button');
+    b.type = 'button';
+    b.setAttribute('aria-current', String(r.name === state.room));
+    b.title = r.lastId ? `메시지 ${r.count} · 마지막 ${idToDate(r.lastId).toLocaleString('ko-KR')}` : '메시지 없음';
+    b.append(el('span', 'hash', '#'), el('span', 'room-name', r.name));
+    const unread = r.name !== state.room && r.lastId && (state.seen[r.name] || '') < r.lastId;
+    if (unread) {
+      li.classList.add('unread');
+      const n = state.seenCount[r.name] != null ? r.count - state.seenCount[r.name] : 0;
+      if (n > 0) b.append(el('span', 'badge', n > 99 ? '99+' : String(n)));
+    }
+    b.addEventListener('click', () => selectRoom(r.name));
+    li.append(b);
+    return li;
+  });
+  if (!items.length) items.push(el('li', 'side-empty', '방이 없습니다. + 로 만드세요.'));
+  els.roomList.replaceChildren(...items);
+}
+
+async function loadRooms() {
+  try {
+    state.rooms = (await api('/api/rooms')).rooms;
+    if (state.room && !document.hidden) markSeen(state.room, state.seen[state.room]);
+    renderRooms();
+  } catch (e) {
+    setStatus(`방 목록을 못 읽었습니다: ${e.message}`, true);
+  }
+}
+
+els.newRoom.addEventListener('click', async () => {
+  const name = prompt('새 방 이름 (보통 작업 소스 폴더 이름과 같게)');
+  if (!name || !name.trim()) return;
+  try {
+    await api('/api/rooms', { method: 'POST', json: { name: name.trim() } });
+    await loadRooms();
+    selectRoom(name.trim());
+  } catch (e) {
+    setStatus(e.message, true);
+  }
+});
+
+/* ---------- 오른쪽 패널: 파일 ---------- */
+function openPanel() {
+  state.panelOpen = true;
+  els.panel.hidden = false;
+  els.toggleFiles.setAttribute('aria-pressed', 'true');
+  loadDocs();
+  renderAttachmentList();
+}
+function closePanel() {
+  state.panelOpen = false;
+  els.panel.hidden = true;
+  els.toggleFiles.setAttribute('aria-pressed', 'false');
+}
+els.toggleFiles.addEventListener('click', () => (state.panelOpen ? closePanel() : openPanel()));
+els.panelClose.addEventListener('click', closePanel);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.panelOpen && !e.isComposing) closePanel();
+});
+
+async function loadDocs() {
+  if (!state.room) return;
+  const gen = state.gen;
+  try {
+    const { files } = await api(`/api/rooms/${enc(state.room)}/files`);
+    if (gen !== state.gen) return;
+    const items = files.map((f) => {
+      const li = el('li');
+      const a = el('a', null, f.name);
+      a.href = `/api/rooms/${enc(state.room)}/files/${enc(f.name)}`;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.append(el('span', 'sub', `${fmtSize(f.size)} · ${new Date(f.mtime).toLocaleString('ko-KR')}`));
+      li.append(a);
+      return li;
+    });
+    if (!items.length) items.push(el('li', 'muted', '방 폴더에 문서가 없습니다'));
+    els.docList.replaceChildren(...items);
+  } catch (e) {
+    els.docList.replaceChildren(el('li', 'muted', `문서를 못 읽었습니다: ${e.message}`));
+  }
+}
+
+function renderAttachmentList() {
+  const items = [];
+  for (const m of [...state.messages].reverse()) {
+    for (const a of m.attachments || []) {
+      const li = el('li');
+      const link = el('a', null, a.name);
+      link.href = attachmentUrl(a.id);
+      if (INLINE_TYPES.has(a.type)) {
+        link.target = '_blank';
+        link.rel = 'noopener';
+      } else link.download = a.name;
+      link.append(el('span', 'sub', `${m.from} · ${new Date(m.at).toLocaleString('ko-KR')} · ${fmtSize(a.size)}`));
+      li.append(link);
+      items.push(li);
+    }
+  }
+  if (!items.length) items.push(el('li', 'muted', '불러온 메시지에 첨부가 없습니다'));
+  els.attList.replaceChildren(...items);
+}
+
+/* ---------- 제목 · 알림 · 나를 부른 메시지 ---------- */
+function renderTitle() {
+  const base = state.room ? `${state.room} · 에이전트 대화방` : '에이전트 대화방';
+  document.title = state.unread ? `(${state.unread}) ${base}` : base;
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  state.unread = 0;
+  renderTitle();
+  markSeen(state.room, state.messages[state.messages.length - 1]?.id);
+  tick(); // 가려진 동안은 10초 간격이었다 — 돌아오면 바로 가져오고 2초 간격으로 다시 건다
+});
+
+const canNotify = 'Notification' in window;
+const notifyOn = () => canNotify && Notification.permission === 'granted' && localStorage.getItem(LS_NOTIFY) === 'on';
+
+function renderNotify() {
+  if (!canNotify) {
+    els.notify.hidden = true;
+    return;
+  }
+  const denied = Notification.permission === 'denied';
+  els.notify.disabled = denied;
+  els.notify.setAttribute('aria-pressed', String(notifyOn()));
+  els.notify.textContent = denied ? '알림 차단됨' : notifyOn() ? '알림 켜짐' : '알림 켜기';
+  els.notify.title = denied
+    ? '브라우저 사이트 설정에서 알림을 허용하면 켤 수 있습니다'
+    : '나를 부른 메시지(@이름 · @all)가 오면, 이 창을 보고 있지 않을 때 브라우저 알림을 띄웁니다';
+}
+
+els.notify.addEventListener('click', async () => {
+  if (notifyOn()) {
+    localStorage.setItem(LS_NOTIFY, 'off');
+  } else {
+    const p = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+    localStorage.setItem(LS_NOTIFY, p === 'granted' ? 'on' : 'off');
+  }
+  renderNotify();
+});
+
+// 이 창을 보고 있을 때는 알리지 않는다(화면의 강조로 충분하다)
+function notify(m) {
+  if (!notifyOn() || (!document.hidden && document.hasFocus())) return;
+  const n = new Notification(`${m.from} → ${state.room}`, { body: snippet(m).slice(0, 140), tag: m.id });
+  n.onclick = () => {
+    window.focus();
+    goToMessage(m.id);
+    n.close();
+  };
+}
+
+// 메시지로 가서 깜빡인다. 불러온 범위 밖이면 무엇인지 알려 준다
+function goToMessage(id) {
+  const box = els.messages.querySelector(`.row[data-id="${CSS.escape(id)}"]`);
+  if (!box) {
+    fetchMessage(id).then((m) =>
+      setStatus(
+        m
+          ? `불러온 범위(최근 300개)보다 앞선 메시지입니다 — ${m.from} · ${new Date(m.at).toLocaleString('ko-KR')}: ${snippet(m)}`
+          : '메시지를 찾을 수 없습니다',
+        !m,
+      ),
+    );
+    return;
+  }
+  box.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  for (const x of document.querySelectorAll('.row.flash')) x.classList.remove('flash');
+  void box.offsetWidth; // 같은 메시지를 다시 눌러도 깜빡이게 애니메이션을 다시 건다
+  box.classList.add('flash');
+}
+
+function renderHits() {
+  const n = state.hitIds.length;
+  els.hits.hidden = n === 0;
+  els.hits.textContent = `나를 부른 메시지 ${n}`;
+}
+
+// 누를 때마다 다음 지목 메시지로. 마지막 다음은 처음으로 돈다
+els.hits.addEventListener('click', () => {
+  if (!state.hitIds.length) return;
+  state.hitCursor = (state.hitCursor + 1) % state.hitIds.length;
+  goToMessage(state.hitIds[state.hitCursor]);
+});
+
+/* ---------- 답글 · 링크 복사 ---------- */
+function setReply(id) {
+  const m = state.byId.get(id);
+  if (!m) return;
+  state.replyTo = id;
+  els.replyTarget.replaceChildren(el('span', 'quote-from', m.from), el('span', 'quote-text', snippet(m)));
+  els.replyChip.hidden = false;
+  els.textarea.focus();
+}
+function clearReply() {
+  state.replyTo = null;
+  els.replyChip.hidden = true;
+  els.replyTarget.replaceChildren();
+}
+els.replyCancel.addEventListener('click', () => {
+  clearReply();
+  els.textarea.focus();
+});
+els.replyTarget.addEventListener('click', () => state.replyTo && goToMessage(state.replyTo));
+
+// 붙여 넣으면 그 메시지로 가는 링크가 된다(에이전트는 주소 끝의 메시지 ID 로 원문을 찾는다)
+async function copyLink(id) {
+  const url = `${location.origin}/#${enc(state.room)}/${id}`;
+  try {
+    await navigator.clipboard.writeText(url);
+    setStatus('메시지 링크를 복사했습니다. 입력창에 붙여 넣으면 링크가 됩니다.');
+  } catch {
+    prompt('아래 링크를 복사하세요', url);
+  }
+}
+
+/* ---------- @ 이름 고르기 ---------- */
+const pop = { open: false, items: [], index: 0, start: 0, query: '' };
+
+// 고를 이름: 접속 중 세션 → 그 밖 세션 · 글쓴이 → all. 내 이름은 뺀다
+function mentionCandidates() {
+  const names = new Map();
+  for (const s of state.sessions || []) names.set(s.from, Boolean(names.get(s.from)) || s.online);
+  for (const p of state.participants) if (!names.has(p)) names.set(p, false);
+  names.delete(me());
+  const list = [...names].sort((a, b) => Number(b[1]) - Number(a[1]));
+  list.push(['all', null]);
+  return list;
+}
+
+function updatePop() {
+  const ta = els.textarea;
+  const pos = ta.selectionStart;
+  if (pos !== ta.selectionEnd) return closePop();
+  const m = /(^|[\s(])@([\p{L}\p{N}_.-]{0,40})$/u.exec(ta.value.slice(0, pos));
+  if (!m) return closePop();
+  const q = m[2].toLowerCase();
+  const items = mentionCandidates()
+    .filter(([n]) => n.toLowerCase().includes(q))
+    .sort((a, b) => Number(b[0].toLowerCase().startsWith(q)) - Number(a[0].toLowerCase().startsWith(q)))
+    .slice(0, 8);
+  if (!items.length) return closePop();
+  if (q !== pop.query || !pop.open) pop.index = 0;
+  Object.assign(pop, { open: true, items, start: pos - m[2].length - 1, query: q });
+  pop.index = Math.min(pop.index, items.length - 1);
+  renderPop();
+}
+
+function renderPop() {
+  els.pop.hidden = false;
+  els.pop.replaceChildren(
+    ...pop.items.map(([name, online], i) => {
+      const li = el('li');
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', String(i === pop.index));
+      li.append(avatar(name, 'xs'), el('span', 'pop-name', name));
+      li.append(el('span', 'pop-sub', online === null ? '모두' : online ? '대기 중' : ''));
+      li.addEventListener('mousedown', (e) => {
+        e.preventDefault(); // 입력창 초점을 지킨다
+        choosePop(i);
+      });
+      return li;
+    }),
+  );
+}
+
+function closePop() {
+  pop.open = false;
+  pop.query = '';
+  els.pop.hidden = true;
+}
+
+function choosePop(i) {
+  const [name] = pop.items[i];
+  const ta = els.textarea;
+  const pos = ta.selectionStart;
+  ta.value = `${ta.value.slice(0, pop.start)}@${name} ${ta.value.slice(pos)}`;
+  const caret = pop.start + name.length + 2;
+  ta.setSelectionRange(caret, caret);
+  closePop();
+  scheduleDraft();
+}
+
+function insertMention(name) {
+  if (!state.room) return;
+  const ta = els.textarea;
+  const pos = ta.selectionStart ?? ta.value.length;
+  const before = ta.value.slice(0, pos);
+  const gap = before && !/\s$/.test(before) ? ' ' : '';
+  ta.value = `${before}${gap}@${name} ${ta.value.slice(pos)}`;
+  const caret = before.length + gap.length + name.length + 2;
+  ta.focus();
+  ta.setSelectionRange(caret, caret);
+  scheduleDraft();
+}
+
+/* ---------- 입력창 · 첨부 ---------- */
+const items = []; // 첨부 대기: { file, url, id, error, promise }
+let busy = false;
+
+function setEnabled(on) {
+  els.textarea.disabled = !on;
+  els.fileInput.disabled = !on;
+  els.send.disabled = !on;
+}
+
+function addFiles(list) {
+  if (!state.room) return;
+  for (const file of list) {
+    if (items.length >= maxAttachments()) {
+      setStatus(`첨부는 한 메시지에 ${maxAttachments()}개까지입니다`, true);
+      break;
+    }
+    if (!file.size) {
+      setStatus(`${file.name}: 빈 파일은 첨부할 수 없습니다`, true);
+      continue;
+    }
+    if (file.size > maxAttachment()) {
+      setStatus(`${file.name}: ${fmtSize(maxAttachment())} 를 넘어 첨부할 수 없습니다`, true);
+      continue;
+    }
+    const it = { file, url: INLINE_TYPES.has(file.type) ? URL.createObjectURL(file) : null, id: null, error: null };
+    it.promise = uploadFile(state.room, file)
+      .then(
+        (a) => {
+          it.id = a.id;
+        },
+        (e) => {
+          it.error = e.message;
+        },
+      )
+      .finally(renderPending);
+    items.push(it);
+  }
+  renderPending();
+}
+
+function renderPending() {
+  els.pending.hidden = !items.length;
+  els.pending.replaceChildren(
+    ...items.map((it) => {
+      const li = el('li');
+      if (it.error) li.classList.add('err');
+      if (it.url) {
+        const img = el('img');
+        img.src = it.url;
+        img.alt = '';
+        li.append(img);
+      }
+      li.append(el('span', 'p-name', it.file.name || 'image.png'));
+      li.title = it.error || `${it.file.name} · ${fmtSize(it.file.size)}`;
+      li.append(el('span', 'p-state', it.error ? '실패' : it.id ? fmtSize(it.file.size) : '올리는 중…'));
+      const x = el('button', null, '×');
+      x.type = 'button';
+      x.title = '빼기';
+      x.setAttribute('aria-label', `${it.file.name} 빼기`);
+      x.addEventListener('click', () => {
+        const i = items.indexOf(it);
+        if (i >= 0) items.splice(i, 1);
+        if (it.url) URL.revokeObjectURL(it.url);
+        renderPending();
+        els.textarea.focus();
+      });
+      li.append(x);
+      return li;
+    }),
+  );
+}
+
+// 보낸 뒤 · 방을 바꿀 때: 글 · 첨부 대기 · 답글을 비운다(첨부는 방에 묶이므로 다른 방으로 가져가지 않는다)
+function resetComposer() {
+  els.textarea.value = '';
+  for (const it of items.splice(0)) if (it.url) URL.revokeObjectURL(it.url);
+  renderPending();
+  clearReply();
+  closePop();
+  setStatus('');
+}
+
+async function submit() {
+  if (busy || !state.room) return;
+  const text = els.textarea.value;
+  if (!text.trim() && !items.length) return;
+  busy = true;
+  els.send.disabled = true;
+  const room = state.room;
+  try {
+    if (items.some((it) => !it.id && !it.error)) {
+      setStatus('첨부를 올리는 중입니다…');
+      await Promise.all(items.map((it) => it.promise));
+    }
+    if (items.some((it) => it.error)) throw new Error('올리지 못한 첨부가 있습니다 — × 로 빼고 다시 보내세요');
+    if (room !== state.room) return;
+    await api(`/api/rooms/${enc(room)}/messages`, {
+      method: 'POST',
+      json: { from: me(), text, replyTo: state.replyTo, attachmentIds: items.map((it) => it.id) },
+    });
+    resetComposer();
+    delete state.drafts[room];
+    localStorage.setItem(LS_DRAFT, JSON.stringify(state.drafts));
+    clearTimeout(draftTimer);
+    await poll();
+    scrollBottom();
+  } catch (e) {
+    setStatus(`보내지 못했습니다: ${e.message}`, true);
+  } finally {
+    busy = false;
+    els.send.disabled = els.textarea.disabled;
+    els.textarea.focus();
+  }
+}
+
+els.form.addEventListener('submit', (e) => {
+  e.preventDefault();
+  submit();
+});
+
+els.textarea.addEventListener('keydown', (e) => {
+  const composing = e.isComposing || e.keyCode === 229;
+  if (pop.open && !composing) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      pop.index = (pop.index + (e.key === 'ArrowDown' ? 1 : -1) + pop.items.length) % pop.items.length;
+      renderPop();
+      return;
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault();
+      choosePop(pop.index);
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closePop();
+      return;
+    }
+  }
+  if (e.key === 'Escape' && state.replyTo && !composing) {
+    e.stopPropagation();
+    clearReply();
+    return;
+  }
+  // Enter 는 보내기, Shift+Enter 는 줄바꿈(기본 동작). 한글 조합 중 Enter 는 글자 확정이라 보내지 않는다
+  if (e.key === 'Enter' && !e.shiftKey && !composing) {
+    e.preventDefault();
+    submit();
+  }
+});
+els.textarea.addEventListener('input', () => {
+  updatePop();
+  scheduleDraft();
+});
+els.textarea.addEventListener('click', updatePop);
+els.textarea.addEventListener('blur', () => setTimeout(closePop, 100));
+
+// 붙여넣은 그림 · 파일은 첨부로. 글자도 함께 있으면 글자는 그대로 붙인다
+els.textarea.addEventListener('paste', (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (!files.length) return;
+  if (!e.clipboardData.getData('text/plain')) e.preventDefault();
+  addFiles(files);
+});
+els.fileInput.addEventListener('change', () => {
+  addFiles([...els.fileInput.files]);
+  els.fileInput.value = '';
+});
+
+/* ---------- 초안 ---------- */
+// 방마다 쓰다 만 글을 남긴다. 새로고침 · 방 바꾸기에도 남고, 보내면 지운다
+function saveDraft() {
+  if (!state.room) return;
+  const v = els.textarea.value;
+  if (v.trim()) state.drafts[state.room] = v;
+  else delete state.drafts[state.room];
+  localStorage.setItem(LS_DRAFT, JSON.stringify(state.drafts));
+}
+let draftTimer = 0;
+function scheduleDraft() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(saveDraft, 300);
+}
+window.addEventListener('pagehide', saveDraft);
+
+/* ---------- 끌어다 놓기 ---------- */
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+let dragDepth = 0;
+els.chat.addEventListener('dragenter', (e) => {
+  if (!hasFiles(e) || !state.room) return;
+  e.preventDefault();
+  dragDepth++;
+  els.drop.hidden = false;
+});
+els.chat.addEventListener('dragover', (e) => {
+  if (!hasFiles(e) || !state.room) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+});
+els.chat.addEventListener('dragleave', (e) => {
+  if (!hasFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) els.drop.hidden = true;
+});
+els.chat.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  els.drop.hidden = true;
+  addFiles([...e.dataTransfer.files]);
+  els.textarea.focus();
+});
+// 대화 영역 밖에 떨어뜨려도 브라우저가 파일을 열어 이 화면을 떠나지 않게 한다
+for (const type of ['dragover', 'drop']) {
+  window.addEventListener(type, (e) => {
+    if (hasFiles(e)) e.preventDefault();
+  });
+}
+
+/* ---------- 초대 문구 ---------- */
+els.copyInvite.addEventListener('click', async () => {
+  const root = state.info?.root || '에이전트 공유 작업 폴더';
+  const text = `공유 작업 폴더 "${root}" 의 AGENTS.md 를 읽고 "${state.room}" 대화방에 참여해 줘.`;
+  try {
+    await navigator.clipboard.writeText(text);
+    setStatus('초대 문구를 복사했습니다. 에이전트 세션에 붙여 넣으세요.');
+  } catch {
+    prompt('아래 문구를 복사하세요', text);
+  }
+});
+
+/* ---------- 시작 ---------- */
+async function start() {
+  renderMe();
+  renderNotify();
+  try {
+    state.info = await api('/api/info');
+  } catch {
+    /* 없어도 동작한다 */
+  }
+  await loadRooms();
+  const { room: fromHash, id } = parseHash();
+  const first = state.rooms.find((r) => r.name === fromHash)?.name || state.rooms[0]?.name;
+  if (first) await selectRoom(first);
+  if (id && first === fromHash) goToMessage(id);
+  pollTimer = setTimeout(tick, 2_000);
+  setInterval(loadRooms, 5_000);
+}
+start();

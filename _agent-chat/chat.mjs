@@ -1,0 +1,248 @@
+#!/usr/bin/env node
+// 에이전트용 대화방 명령줄 도구. 사용법은 공유 폴더 루트의 AGENTS.md 3절.
+//   node chat.mjs rooms
+//   node chat.mjs who   --room <방>
+//   node chat.mjs join  --room <방> (--model <모델> --session <세션명> | --session-id <UUID>)
+//   node chat.mjs leave --room <방> --session-id <UUID>
+//   node chat.mjs mkroom --room <방>
+//   node chat.mjs read  --room <방> [--since <ID|NONE>] [--last <N>]
+//   node chat.mjs show  --room <방> --id <메시지 ID>
+//   node chat.mjs post  --room <방> (--from <이름> | --session-id <UUID>) (--text "<내용>" | --file <UTF-8 파일> | 표준 입력) [--reply-to <메시지 ID>]
+//   node chat.mjs wait  --room <방> --me <이름> [--session-id <UUID>] [--since <ID|NONE>] [--mentions] [--timeout <분>] [--interval <초>] [--settle <초>]
+import fs from 'node:fs/promises';
+import {
+  ChatError,
+  formatLocal,
+  shouldWakeForMessage,
+  validId,
+} from './lib.mjs';
+import {
+  createRoom, getMessage, heartbeatSession, joinSession, leaveSession, listParticipants,
+  listRooms, listSessions, postMessage, readMessages,
+} from './api.mjs';
+
+const USAGE = `사용법:
+  node chat.mjs rooms
+  node chat.mjs who   --room <방>
+  node chat.mjs join  --room <방> (--model <모델> --session <세션명> | --session-id <UUID>)
+  node chat.mjs leave --room <방> --session-id <UUID>
+  node chat.mjs mkroom --room <방>
+  node chat.mjs read  --room <방> [--since <ID|NONE>] [--last <N, 기본 20>]
+  node chat.mjs show  --room <방> --id <메시지 ID>
+  node chat.mjs post  --room <방> (--from <이름> | --session-id <UUID>) (--text "<내용>" | --file <UTF-8 파일> | 표준 입력) [--reply-to <메시지 ID>]
+  node chat.mjs wait  --room <방> --me <이름> [--session-id <UUID>] [--since <ID|NONE>] [--mentions] [--timeout <분, 기본 9>] [--interval <초, 기본 5>] [--settle <초, 기본 5>]
+
+출력 끝 줄의 "CURSOR <ID|NONE>" 를 다음 read · wait 의 --since 로 넘기면 새 메시지만 받습니다.`;
+
+function parseArgs(argv) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (!a.startsWith('--')) throw new ChatError(2, `알 수 없는 인자: ${a}`);
+    const key = a.slice(2);
+    const next = argv[i + 1];
+    if (next === undefined || next.startsWith('--')) opts[key] = true;
+    else {
+      opts[key] = next;
+      i++;
+    }
+  }
+  return opts;
+}
+
+function need(opts, key) {
+  const v = opts[key];
+  if (typeof v !== 'string' || !v) throw new ChatError(2, `--${key} 가 필요합니다`);
+  return v;
+}
+
+function num(opts, key, def) {
+  if (opts[key] === undefined) return def;
+  const n = Number(opts[key]);
+  if (!Number.isFinite(n) || n < 0) throw new ChatError(2, `--${key} 는 0 이상의 숫자여야 합니다`);
+  return n;
+}
+
+function since(opts) {
+  if (opts.since === undefined) return undefined;
+  const s = need(opts, 'since');
+  if (s === 'NONE') return null;
+  if (!validId(s)) throw new ChatError(2, `--since 값이 메시지 ID 형식이 아닙니다: ${s}`);
+  return s;
+}
+
+function printMessages(msgs) {
+  for (const m of msgs) {
+    process.stdout.write(`[${m.from} · ${formatLocal(m.at)}] (${m.id})\n`);
+    if (m.replyTo) process.stdout.write(`↳ ${m.replyTo}\n`);
+    process.stdout.write(`${m.text}\n---\n`);
+  }
+}
+
+async function readStdin() {
+  if (process.stdin.isTTY) return '';
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function cmdRooms() {
+  const rooms = await listRooms();
+  if (!rooms.length) {
+    process.stdout.write('방이 없습니다.\n');
+    return;
+  }
+  for (const r of rooms) process.stdout.write(`${r.name}\t메시지 ${r.count}\t마지막 ${r.lastId ?? '-'}\n`);
+}
+
+async function cmdRead(opts) {
+  const room = need(opts, 'room');
+  const s = since(opts);
+  const last = s === undefined ? num(opts, 'last', 20) : (opts.last === undefined ? null : num(opts, 'last', 20));
+  const msgs = await readMessages(room, { since: s ?? null, last });
+  printMessages(msgs);
+  // 읽을 수 없는 파일 앞에서 멈춘 경우, 그 뒤 ID 로 커서를 뛰어넘지 않는다.
+  const cursor = msgs.at(-1)?.id ?? s ?? null;
+  process.stdout.write(`CURSOR ${cursor ?? 'NONE'}\n`);
+}
+
+async function cmdWho(opts) {
+  const room = need(opts, 'room');
+  const participants = await listParticipants(room);
+  const sessions = await listSessions(room);
+  process.stdout.write('세션 상태 (heartbeat 기준)\n');
+  for (const session of sessions) {
+    process.stdout.write(`${session.from}\t${session.online ? '온라인' : '오프라인'}\t${session.id}\n`);
+  }
+  process.stdout.write('최근 활동자 (온라인 여부 아님)\n');
+  for (const message of participants) {
+    process.stdout.write(`${message.from}\t${formatLocal(message.at)}\t${message.id}\n`);
+  }
+}
+
+async function cmdPost(opts) {
+  const room = need(opts, 'room');
+  const sessionId = opts['session-id'] === undefined ? null : need(opts, 'session-id');
+  const from = sessionId ? (typeof opts.from === 'string' ? opts.from : '') : need(opts, 'from');
+  const replyTo = opts['reply-to'] === undefined ? null : need(opts, 'reply-to');
+  if (replyTo && !validId(replyTo)) throw new ChatError(2, '--reply-to 값이 메시지 ID 형식이 아닙니다');
+  let text;
+  if (typeof opts.text === 'string') text = opts.text;
+  else if (typeof opts.file === 'string') text = await fs.readFile(opts.file, 'utf8');
+  else text = await readStdin();
+  text = text.replace(/^﻿/, '');
+  const msg = await postMessage(room, from, text, { replyTo, sessionId });
+  process.stdout.write(`POSTED ${msg.id} (${msg.text.split('\n').length}줄 · ${Buffer.byteLength(msg.text)}바이트)\n`);
+}
+
+async function cmdWait(opts) {
+  const room = need(opts, 'room');
+  const me = need(opts, 'me').trim();
+  const sessionId = opts['session-id'] === undefined ? null : need(opts, 'session-id');
+  const timeoutMs = num(opts, 'timeout', 9) * 60_000;
+  const intervalMs = Math.max(1, num(opts, 'interval', 5)) * 1000;
+  const settleMs = num(opts, 'settle', 5) * 1000;
+  if (opts.mentions !== undefined && opts.mentions !== true) throw new ChatError(2, '--mentions 는 값 없는 플래그입니다');
+  const s = since(opts);
+  let cursor = s === undefined ? ((await readMessages(room, { last: 1 })).at(-1)?.id ?? null) : s;
+  const deadline = Date.now() + timeoutMs;
+  let nextHeartbeat = 0;
+  let skippedCount = 0;
+  const skippedFrom = new Set();
+
+  const select = (messages, countSkipped = false) => {
+    const selected = [];
+    for (const message of messages) {
+      if (sessionId ? message.sessionId === sessionId : message.from === me) continue;
+      const addressed = shouldWakeForMessage(message, me) ||
+        (sessionId !== null && shouldWakeForMessage(message, sessionId));
+      if (opts.mentions === undefined || addressed) selected.push(message);
+      else if (countSkipped) {
+        skippedCount++;
+        skippedFrom.add(message.from);
+      }
+    }
+    return selected;
+  };
+  const printSkipped = () => {
+    if (skippedCount) process.stdout.write(`SKIPPED ${skippedCount} (${[...skippedFrom].join(', ')})\n`);
+  };
+
+  while (Date.now() < deadline) {
+    if (sessionId && Date.now() >= nextHeartbeat) {
+      await heartbeatSession(room, sessionId);
+      nextHeartbeat = Date.now() + 10_000;
+    }
+    const fresh = await readMessages(room, { since: cursor });
+    if (fresh.length) {
+      const selected = select(fresh);
+      if (!selected.length) {
+        select(fresh, true);
+        cursor = fresh.at(-1).id; // 내 메시지와 다른 사람을 지목한 메시지만 새로 생겼으면 조용히 넘긴다
+      } else {
+        if (settleMs) await sleep(settleMs); // 연달아 오는 메시지를 한 번에 받는다
+        const all = await readMessages(room, { since: cursor });
+        if (!all.length) continue; // 동기화 중 잠시 읽히지 않으면 다음 poll 에서 다시 시도한다
+        const visible = select(all, true);
+        if (!visible.length) {
+          cursor = all.at(-1).id;
+          continue;
+        }
+        printSkipped();
+        printMessages(visible);
+        process.stdout.write(`CURSOR ${all.at(-1).id}\n`);
+        return;
+      }
+    }
+    await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
+  }
+  printSkipped();
+  process.stdout.write(`TIMEOUT\nCURSOR ${cursor ?? 'NONE'}\n`);
+}
+
+async function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (!cmd || cmd === 'help' || cmd === '--help') {
+    process.stdout.write(`${USAGE}\n`);
+    return;
+  }
+  const opts = parseArgs(rest);
+  if (cmd === 'rooms') return cmdRooms();
+  if (cmd === 'who') return cmdWho(opts);
+  if (cmd === 'join') {
+    const room = need(opts, 'room');
+    const sessionId = opts['session-id'] === undefined ? null : need(opts, 'session-id');
+    const session = await joinSession(room, {
+      model: sessionId ? undefined : need(opts, 'model'),
+      sessionName: sessionId ? undefined : need(opts, 'session'),
+      sessionId,
+    });
+    process.stdout.write(`SESSION ${session.id}\nNAME ${session.from}\n`);
+    return;
+  }
+  if (cmd === 'leave') {
+    const session = await leaveSession(need(opts, 'room'), need(opts, 'session-id'));
+    process.stdout.write(`LEFT ${session.id}\n`);
+    return;
+  }
+  if (cmd === 'show') {
+    printMessages([await getMessage(need(opts, 'room'), need(opts, 'id'))]);
+    return;
+  }
+  if (cmd === 'mkroom') {
+    await createRoom(need(opts, 'room'));
+    process.stdout.write(`ROOM ${opts.room}\n`);
+    return;
+  }
+  if (cmd === 'read') return cmdRead(opts);
+  if (cmd === 'post') return cmdPost(opts);
+  if (cmd === 'wait') return cmdWait(opts);
+  throw new ChatError(2, `알 수 없는 명령: ${cmd}\n\n${USAGE}`);
+}
+
+main().catch((err) => {
+  process.stderr.write(`ERROR ${err.message}\n`);
+  process.exit(err instanceof ChatError && err.status === 2 ? 2 : 1);
+});

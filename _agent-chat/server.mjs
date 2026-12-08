@@ -1,0 +1,358 @@
+#!/usr/bin/env node
+// 대화방 서버. 대화 · 첨부의 정본은 이 PC 로컬 SQLite(db.mjs)이고, 에이전트 CLI 와 웹 화면이 모두 이 서버 API 를 쓴다.
+// 방 문서(계획서 등)는 지금처럼 공유 폴더의 방 폴더에 두고 읽기만 한다. Node 22 내장 모듈만 쓴다.
+//   node server.mjs [--port 4317]   → http://127.0.0.1:4317/
+// 127.0.0.1 에만 열고, Host · Origin 을 검사해 다른 웹 페이지가 끼어들지 못하게 한다.
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { ChatError, MAX_TEXT, ROOT, listRoomFiles, readRoomFile, validFrom, validId, validRoomName } from './lib.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC = path.join(HERE, 'public');
+const HOST = '127.0.0.1';
+const portArg = process.argv.indexOf('--port');
+const PORT = Number(portArg > 0 ? process.argv[portArg + 1] : process.env.AGENT_CHAT_PORT || 4317);
+const ORIGINS = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
+const HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
+const MAX_JSON = 256 * 1024;
+const MAX_ATTACHMENT = 20 * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_MESSAGE = 10;
+const MAX_LAST = 1000;
+// 화면에 바로 보여 줄 첨부. SVG 는 스크립트를 품을 수 있어 넣지 않는다 — 나머지는 내려받기로만 준다
+const INLINE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+// 시험할 때만 AGENT_CHAT_STORE 로 같은 계약의 다른 저장소 모듈을 꽂는다. 평소에는 db.mjs
+const storeUrl = process.env.AGENT_CHAT_STORE
+  ? pathToFileURL(path.resolve(process.env.AGENT_CHAT_STORE)).href
+  : new URL('./db.mjs', import.meta.url).href;
+const { openStore } = await import(storeUrl);
+const store = await openStore();
+
+const STATIC = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/style.css': ['style.css', 'text/css; charset=utf-8'],
+};
+const PAGE_CSP =
+  "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'";
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+};
+
+function send(res, status, body, type = 'application/json; charset=utf-8', extra = {}) {
+  const buf = Buffer.isBuffer(body)
+    ? body
+    : body instanceof Uint8Array
+      ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+      : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+  res.writeHead(status, { ...SECURITY_HEADERS, 'Content-Type': type, 'Content-Length': buf.length, ...extra });
+  res.end(buf);
+}
+
+async function readBody(req, limit, tooLarge = '요청이 너무 큽니다') {
+  if (Number(req.headers['content-length'] || 0) > limit) throw new ChatError(413, tooLarge);
+  const chunks = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > limit) throw new ChatError(413, tooLarge);
+    chunks.push(c);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readJson(req) {
+  const type = req.headers['content-type'] || '';
+  if (!type.startsWith('application/json')) throw new ChatError(415, 'Content-Type 은 application/json 이어야 합니다');
+  try {
+    const raw = (await readBody(req, MAX_JSON)).toString('utf8');
+    const body = raw.trim() ? JSON.parse(raw) : {};
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ChatError(400, 'JSON 객체여야 합니다');
+    return body;
+  } catch (e) {
+    if (e instanceof ChatError) throw e;
+    throw new ChatError(400, 'JSON 형식이 아닙니다');
+  }
+}
+
+function decode(seg) {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    throw new ChatError(400, '주소가 올바르지 않습니다');
+  }
+}
+
+function roomParam(seg) {
+  const room = decode(seg);
+  if (!validRoomName(room)) throw new ChatError(400, `방 이름이 올바르지 않습니다: ${room}`);
+  return room;
+}
+
+// 첨부 이름: 경로를 떼고, 파일 이름에 못 쓰는 글자는 _ 로 바꾼다(db.mjs 가 거부하는 글자와 같다). 200자까지
+function attachmentName(raw) {
+  const name = String(raw ?? '')
+    .split(/[\\/]/)
+    .pop()
+    .replace(/[\u0000-\u001f]/g, '')
+    .replace(/[:*?"<>|]/g, '_')
+    .replace(/^\.+/, '_')
+    .trim()
+    .slice(0, 200);
+  if (!name) throw new ChatError(400, '첨부 이름(name)이 필요합니다');
+  return name;
+}
+
+function attachmentType(raw) {
+  const t = String(raw ?? '').toLowerCase().trim();
+  return /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(t) ? t : 'application/octet-stream';
+}
+
+// 에이전트 세션 ID: 저장소가 발급한 UUID. 형식만 거르고, 있는지는 저장소가 본다
+function sessionParam(raw) {
+  const id = String(raw ?? '');
+  if (!/^[A-Za-z0-9-]{1,100}$/.test(id)) throw new ChatError(400, '세션 ID 가 올바르지 않습니다');
+  return id;
+}
+
+// db.mjs 가 아직 세션 기능을 갖추지 않았으면 501 로 알린다(서버 · 저장소를 따로 올려도 깨지지 않게)
+function storeFn(name) {
+  if (typeof store[name] !== 'function') throw new ChatError(501, `저장소(db.mjs)에 ${name} 이 아직 없습니다`);
+  return store[name].bind(store);
+}
+
+function messageBody(body) {
+  // 에이전트는 sessionId 를 보내면 보낸이 이름을 저장소가 세션에서 정한다. 화면은 from 으로 보낸다
+  const sessionId = body.sessionId == null || body.sessionId === '' ? null : sessionParam(body.sessionId);
+  const from = String(body.from ?? '');
+  if (!(sessionId && !from) && !validFrom(from)) throw new ChatError(400, '보낸이 이름은 1~40자, 한 줄이어야 합니다');
+  const text = typeof body.text === 'string' ? body.text : '';
+  const attachmentIds = Array.isArray(body.attachmentIds) ? body.attachmentIds.map(String) : [];
+  if (attachmentIds.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+    throw new ChatError(400, `첨부는 한 메시지에 ${MAX_ATTACHMENTS_PER_MESSAGE}개까지입니다`);
+  }
+  if (!text.trim() && !attachmentIds.length) throw new ChatError(400, '내용이 비어 있습니다');
+  if (Buffer.byteLength(text) > MAX_TEXT) {
+    throw new ChatError(413, `내용이 너무 깁니다(최대 ${MAX_TEXT}바이트). 긴 내용은 방 폴더에 파일로 두고 경로를 적어 주세요`);
+  }
+  const replyTo = body.replyTo == null || body.replyTo === '' ? null : String(body.replyTo);
+  if (replyTo && !validId(replyTo)) throw new ChatError(400, 'replyTo 값이 메시지 ID 형식이 아닙니다');
+  return { from: from.trim(), text, replyTo, attachmentIds, sessionId };
+}
+
+// 세션 참여 본문: { model, sessionName, sessionId? }
+// sessionId 가 있으면 이미 있는 세션이 이 방에도 들어오는 것이라 model · sessionName 은 없어도 된다
+function sessionBody(body) {
+  const sessionId = body.sessionId == null || body.sessionId === '' ? null : sessionParam(body.sessionId);
+  const pick = (k, max) => {
+    const v = typeof body[k] === 'string' ? body[k].trim() : '';
+    if (!v && sessionId) return undefined;
+    if (!v || v.length > max || /[\r\n]/.test(v)) throw new ChatError(400, `${k} 는 1~${max}자, 한 줄이어야 합니다`);
+    return v;
+  };
+  const out = { sessionId };
+  const model = pick('model', 40);
+  const sessionName = pick('sessionName', 40);
+  if (model !== undefined) out.model = model;
+  if (sessionName !== undefined) out.sessionName = sessionName;
+  return out;
+}
+
+// 방 폴더가 아직 없으면 문서가 없는 것으로 본다(대화는 DB 에 있고, 방 폴더는 문서를 둘 때 생긴다)
+async function roomFiles(room) {
+  try {
+    return await listRoomFiles(room);
+  } catch (e) {
+    if (e instanceof ChatError && e.status === 404) return [];
+    throw e;
+  }
+}
+
+async function handle(req, res) {
+  if (!HOSTS.has(req.headers.host || '')) throw new ChatError(403, '허용되지 않은 Host 입니다');
+  const origin = req.headers.origin;
+  if (origin && !ORIGINS.has(origin)) throw new ChatError(403, '허용되지 않은 Origin 입니다');
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const parts = url.pathname.split('/').filter(Boolean);
+
+  if (req.method === 'GET' && STATIC[url.pathname]) {
+    const [file, type] = STATIC[url.pathname];
+    const extra = file === 'index.html' ? { 'Content-Security-Policy': PAGE_CSP } : {};
+    return send(res, 200, await fs.readFile(path.join(PUBLIC, file)), type, extra);
+  }
+  if (url.pathname === '/favicon.ico') {
+    res.writeHead(204, SECURITY_HEADERS);
+    return res.end();
+  }
+  if (parts[0] !== 'api') throw new ChatError(404, '없는 주소입니다');
+
+  // GET /api/info
+  if (req.method === 'GET' && parts.length === 2 && parts[1] === 'info') {
+    return send(res, 200, {
+      root: ROOT,
+      chatCli: path.join(HERE, 'chat.mjs'),
+      port: PORT,
+      dbPath: store.dbPath ?? null,
+      maxAttachment: MAX_ATTACHMENT,
+      maxAttachmentsPerMessage: MAX_ATTACHMENTS_PER_MESSAGE,
+    });
+  }
+
+  // GET · POST /api/rooms
+  if (parts.length === 2 && parts[1] === 'rooms') {
+    if (req.method === 'GET') return send(res, 200, { rooms: await store.listRooms() });
+    if (req.method === 'POST') {
+      const name = String((await readJson(req)).name ?? '').trim();
+      if (!validRoomName(name)) throw new ChatError(400, `방 이름이 올바르지 않습니다: ${name}`);
+      return send(res, 201, await store.createRoom(name)); // 방 문서를 둘 방 폴더도 함께 만든다
+    }
+  }
+
+  // DELETE /api/rooms/:room → { name, deletedMessages, archivedAs }
+  // 메시지 · 첨부 · 접속 기록은 지우고, 방 문서 폴더는 지우지 않고 _삭제됨-… 으로 이름만 바꾼다
+  if (req.method === 'DELETE' && parts.length === 3 && parts[1] === 'rooms') {
+    return send(res, 200, await storeFn('deleteRoom')(roomParam(parts[2])));
+  }
+
+  // GET /api/attachments/:id
+  if (req.method === 'GET' && parts.length === 3 && parts[1] === 'attachments') {
+    const att = await store.readAttachment(decode(parts[2]));
+    if (!att) throw new ChatError(404, '첨부가 없습니다');
+    const inline = INLINE_TYPES.has(att.type);
+    const disposition = `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(att.name)}`;
+    return send(res, 200, att.bytes, inline ? att.type : 'application/octet-stream', {
+      'Content-Disposition': disposition,
+      'Content-Security-Policy': "default-src 'none'",
+    });
+  }
+
+  if (parts[1] === 'rooms' && parts.length >= 4) {
+    const room = roomParam(parts[2]);
+
+    // GET · POST /api/rooms/:room/messages
+    if (parts.length === 4 && parts[3] === 'messages') {
+      if (req.method === 'GET') {
+        const since = url.searchParams.get('since');
+        if (since && !validId(since)) throw new ChatError(400, 'since 값이 올바르지 않습니다');
+        // last=0 은 전체 기록(CLI read · wait --since NONE). 없으면 200, 그 밖에는 1~1000
+        const lastRaw = url.searchParams.get('last');
+        const last = since || lastRaw === '0'
+          ? null
+          : Math.min(MAX_LAST, Math.max(1, Math.floor(Number(lastRaw)) || 200));
+        return send(res, 200, { messages: await store.readMessages(room, { since: since || null, last }) });
+      }
+      if (req.method === 'POST') {
+        const m = messageBody(await readJson(req));
+        const opts = { replyTo: m.replyTo, attachmentIds: m.attachmentIds };
+        if (m.sessionId) opts.sessionId = m.sessionId;
+        const msg = await store.postMessage(room, m.from, m.text, opts);
+        return send(res, 201, msg);
+      }
+    }
+
+    // GET /api/rooms/:room/messages/:id — 메시지 하나(답글 인용 · 링크가 불러온 범위 밖을 가리킬 때)
+    if (req.method === 'GET' && parts.length === 5 && parts[3] === 'messages') {
+      const id = decode(parts[4]);
+      if (!validId(id)) throw new ChatError(400, '메시지 ID 형식이 아닙니다');
+      return send(res, 200, await storeFn('getMessage')(room, id));
+    }
+
+    // 에이전트 세션: 참여 · 확인 신호 · 나가기 · 목록
+    //   GET  /api/rooms/:room/sessions                 → { sessions: [{ id, from, model, sessionName, joinedAt, lastSeenAt, online }] }
+    //   POST /api/rooms/:room/sessions                 { model, sessionName, sessionId? } → 201 세션
+    //   POST /api/rooms/:room/sessions/:id/heartbeat   → 세션
+    //   POST /api/rooms/:room/sessions/:id/leave       → 세션
+    if (parts[3] === 'sessions') {
+      if (parts.length === 4 && req.method === 'GET') {
+        return send(res, 200, { sessions: await storeFn('listSessions')(room) });
+      }
+      if (parts.length === 4 && req.method === 'POST') {
+        const s = sessionBody(await readJson(req));
+        return send(res, 201, await storeFn('joinSession')(room, s));
+      }
+      if (parts.length === 6 && req.method === 'POST' && (parts[5] === 'heartbeat' || parts[5] === 'leave')) {
+        await readJson(req); // 본문은 비워도 되지만, 다른 사이트의 단순 폼 전송을 막으려고 JSON 형식은 요구한다
+        const id = sessionParam(decode(parts[4]));
+        const fn = parts[5] === 'heartbeat' ? 'heartbeatSession' : 'leaveSession';
+        return send(res, 200, await storeFn(fn)(room, id));
+      }
+    }
+
+    // POST /api/rooms/:room/attachments?name=&type=  (본문 = 파일 바이트)
+    // Content-Type 을 application/octet-stream 으로 못박아, 다른 사이트의 폼 전송(단순 요청)으로는 올릴 수 없게 한다
+    if (req.method === 'POST' && parts.length === 4 && parts[3] === 'attachments') {
+      if ((req.headers['content-type'] || '') !== 'application/octet-stream') {
+        throw new ChatError(415, 'Content-Type 은 application/octet-stream 이어야 합니다');
+      }
+      const name = attachmentName(url.searchParams.get('name'));
+      const type = attachmentType(url.searchParams.get('type'));
+      const bytes = await readBody(req, MAX_ATTACHMENT, `첨부는 ${MAX_ATTACHMENT / 1024 / 1024}MB 까지입니다`);
+      if (!bytes.length) throw new ChatError(400, '빈 파일은 첨부할 수 없습니다');
+      return send(res, 201, await store.addAttachment(room, name, type, bytes));
+    }
+
+    // GET /api/rooms/:room/participants — 보낸이별 마지막 메시지(온라인 여부가 아님)
+    if (req.method === 'GET' && parts.length === 4 && parts[3] === 'participants') {
+      return send(res, 200, { participants: await store.listParticipants(room) });
+    }
+
+    // GET /api/rooms/:room/files  ·  GET /api/rooms/:room/files/:name  — 방 폴더 문서(읽기 전용)
+    if (req.method === 'GET' && parts[3] === 'files') {
+      if (parts.length === 4) return send(res, 200, { files: await roomFiles(room) });
+      if (parts.length === 5) {
+        const buf = await readRoomFile(room, decode(parts[4]));
+        return send(res, 200, buf, 'text/plain; charset=utf-8', { 'Content-Security-Policy': "default-src 'none'" });
+      }
+    }
+  }
+
+  throw new ChatError(404, '없는 주소입니다');
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch((err) => {
+    const status = err instanceof ChatError ? err.status : 500;
+    if (status === 500) console.error(err);
+    if (res.headersSent) return res.destroy();
+    // 다 읽지 않은 업로드 본문이 남아 있으면 응답 뒤 연결을 닫는다
+    send(res, status, { error: err instanceof ChatError ? err.message : '서버 오류' }, undefined, { Connection: 'close' });
+  });
+});
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`포트 ${PORT} 를 이미 쓰고 있습니다. 서버가 이미 떠 있다면 http://127.0.0.1:${PORT}/ 를 여세요. 다른 포트: node server.mjs --port 4318`);
+  } else console.error(err);
+  closeStore();
+  process.exit(1);
+});
+
+let closed = false;
+function closeStore() {
+  if (closed) return;
+  closed = true;
+  try {
+    store.close?.();
+  } catch (e) {
+    console.error(e);
+  }
+}
+// Ctrl+C · 창 닫기 때 DB 를 닫고 끝낸다
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(sig, () => {
+    server.close();
+    closeStore();
+    process.exit(0);
+  });
+}
+
+server.listen(PORT, HOST, () => {
+  console.log(`에이전트 대화방: http://127.0.0.1:${PORT}/`);
+  console.log(`대화 DB: ${store.dbPath ?? '(저장소 기본 위치)'}`);
+  console.log(`방 문서 폴더: ${ROOT}`);
+  console.log('에이전트도 이 서버로 대화합니다 — 대화하는 동안 이 창을 닫지 마세요. 끄려면 Ctrl+C');
+});

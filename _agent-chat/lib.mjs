@@ -1,0 +1,229 @@
+// 에이전트 대화방 저장소 — server.mjs 와 chat.mjs 가 함께 쓴다.
+// 방 = 공유 폴더 루트의 하위 폴더('_' · '.' 로 시작하지 않는 것)
+// 메시지 = <방>/chat/<UTC 시각>-<보낸이>-<난수>.md 파일 하나 (머리말 from · at + 본문)
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+export const ROOT = path.resolve(process.env.AGENT_CHAT_ROOT || path.join(HERE, '..'));
+export const CHAT_DIR = 'chat';
+export const MAX_TEXT = 64 * 1024;
+export const MAX_FILE_VIEW = 2 * 1024 * 1024;
+const ID_RE = /^\d{8}T\d{9}Z-[\p{L}\p{N}_-]{1,24}-[0-9a-f]{4,8}$/u;
+
+export class ChatError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function validRoomName(name) {
+  return (
+    typeof name === 'string' &&
+    name.length > 0 &&
+    name.length <= 80 &&
+    name.trim() === name &&
+    !name.startsWith('_') &&
+    !name.startsWith('.') &&
+    !/[\\/:*?"<>|\u0000-\u001f]/.test(name)
+  );
+}
+
+export function validFrom(from) {
+  return (
+    typeof from === 'string' &&
+    from.trim().length > 0 &&
+    from.length <= 40 &&
+    !/[\u0000-\u001f�]/.test(from) // U+FFFD: UTF-8 이 아닌 입력이 깨진 흔적
+  );
+}
+
+export function validId(id) {
+  return typeof id === 'string' && ID_RE.test(id);
+}
+
+function roomDir(room) {
+  if (!validRoomName(room)) throw new ChatError(400, `방 이름이 올바르지 않습니다: ${room}`);
+  const dir = path.join(ROOT, room);
+  if (path.dirname(dir) !== ROOT) throw new ChatError(400, '방 이름이 올바르지 않습니다');
+  return dir;
+}
+
+async function isDir(p) {
+  try {
+    return (await fs.stat(p)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function requireRoom(room) {
+  const dir = roomDir(room);
+  if (!(await isDir(dir))) throw new ChatError(404, `방이 없습니다: ${room}`);
+  return dir;
+}
+
+// 20261208T054100123Z — 고정 폭이라 문자열 정렬 = 시간 정렬
+export function stamp(date = new Date()) {
+  return date.toISOString().replace(/[-:.]/g, '');
+}
+
+function slug(from) {
+  const s = from.trim().replace(/[^\p{L}\p{N}_-]+/gu, '_').replace(/^_+|_+$/g, '').slice(0, 24);
+  return s || 'anon';
+}
+
+export function newId(from, date = new Date()) {
+  return `${stamp(date)}-${slug(from)}-${crypto.randomBytes(2).toString('hex')}`;
+}
+
+export function parseMessage(id, raw) {
+  const text = raw.replace(/^﻿/, '').replace(/\r\n/g, '\n');
+  const m = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(text);
+  if (!m) return null;
+  const meta = {};
+  for (const line of m[1].split('\n')) {
+    const i = line.indexOf(':');
+    if (i > 0) meta[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  if (!meta.from || !meta.at) return null;
+  return { id, from: meta.from, at: meta.at, text: m[2].replace(/\s+$/, '') };
+}
+
+// @repo/auth-client 같은 패키지 경로는 지목으로 보지 않는다.
+const MENTION_RE = /(^|[\s(])@([\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*)(?![\p{L}\p{N}_/-])/gu;
+
+/** wait --mentions 에서 깨울 메시지인가. 사용자 메시지는 지목과 무관하게 전달한다. */
+export function shouldWakeForMessage(message, me) {
+  if (message.from === '사용자') return true;
+  const mentions = [...message.text.matchAll(MENTION_RE)].map((m) => m[2]);
+  return mentions.some((name) => name === me || name === 'all' || name === '모두');
+}
+
+export async function listRooms() {
+  let entries;
+  try {
+    entries = await fs.readdir(ROOT);
+  } catch {
+    return [];
+  }
+  const rooms = [];
+  for (const name of entries) {
+    if (!validRoomName(name)) continue;
+    const dir = path.join(ROOT, name);
+    if (!(await isDir(dir))) continue;
+    const ids = await listMessageIds(name);
+    rooms.push({ name, count: ids.length, lastId: ids.at(-1) ?? null });
+  }
+  rooms.sort((a, b) => (b.lastId ?? '').localeCompare(a.lastId ?? '') || a.name.localeCompare(b.name));
+  return rooms;
+}
+
+export async function createRoom(room) {
+  const dir = roomDir(room);
+  await fs.mkdir(path.join(dir, CHAT_DIR), { recursive: true });
+  return { name: room };
+}
+
+export async function listMessageIds(room) {
+  const dir = path.join(roomDir(room), CHAT_DIR);
+  let names;
+  try {
+    names = await fs.readdir(dir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((n) => n.endsWith('.md'))
+    .map((n) => n.slice(0, -3))
+    .filter(validId)
+    .sort();
+}
+
+/**
+ * since 뒤의 메시지를 시간 순으로 읽는다. last 를 주면 끝에서 그만큼만.
+ * 동기화 중이라 아직 읽을 수 없는 파일을 만나면 그 앞에서 멈춘다(커서가 건너뛰지 않게).
+ */
+export async function readMessages(room, { since = null, last = null } = {}) {
+  await requireRoom(room);
+  let ids = await listMessageIds(room);
+  if (since) ids = ids.filter((id) => id > since);
+  if (last) ids = ids.slice(-last);
+  const dir = path.join(roomDir(room), CHAT_DIR);
+  const out = [];
+  for (const id of ids) {
+    let msg = null;
+    try {
+      msg = parseMessage(id, await fs.readFile(path.join(dir, `${id}.md`), 'utf8'));
+    } catch {
+      msg = null;
+    }
+    if (!msg) break;
+    out.push(msg);
+  }
+  return out;
+}
+
+export async function latestId(room) {
+  return (await listMessageIds(room)).at(-1) ?? null;
+}
+
+export async function postMessage(room, from, text, { date = new Date() } = {}) {
+  await requireRoom(room);
+  if (!validFrom(from)) throw new ChatError(400, '보낸이 이름은 1~40자, 한 줄이어야 합니다');
+  if (typeof text !== 'string' || !text.trim()) throw new ChatError(400, '내용이 비어 있습니다');
+  const body = text.replace(/\r\n/g, '\n').replace(/\s+$/, '');
+  if (Buffer.byteLength(body) > MAX_TEXT) throw new ChatError(413, `내용이 너무 깁니다(최대 ${MAX_TEXT}바이트). 긴 내용은 방 폴더에 파일로 두고 경로를 적어 주세요`);
+  const dir = path.join(roomDir(room), CHAT_DIR);
+  await fs.mkdir(dir, { recursive: true });
+  const id = newId(from, date);
+  const at = date.toISOString();
+  const tmp = path.join(dir, `.${id}.tmp`);
+  await fs.writeFile(tmp, `---\nfrom: ${from.trim()}\nat: ${at}\n---\n${body}\n`, 'utf8');
+  await fs.rename(tmp, path.join(dir, `${id}.md`));
+  return { id, from: from.trim(), at, text: body };
+}
+
+export async function listRoomFiles(room) {
+  const dir = await requireRoom(room);
+  const out = [];
+  for (const name of await fs.readdir(dir)) {
+    if (name.startsWith('.')) continue;
+    try {
+      const st = await fs.stat(path.join(dir, name));
+      if (st.isFile()) out.push({ name, size: st.size, mtime: st.mtime.toISOString() });
+    } catch {
+      /* 동기화 중인 파일은 건너뛴다 */
+    }
+  }
+  out.sort((a, b) => b.mtime.localeCompare(a.mtime));
+  return out;
+}
+
+export async function readRoomFile(room, name) {
+  const dir = await requireRoom(room);
+  if (typeof name !== 'string' || !name || name.startsWith('.') || /[\\/:*?"<>|\u0000-\u001f]/.test(name)) {
+    throw new ChatError(400, '파일 이름이 올바르지 않습니다');
+  }
+  const file = path.join(dir, name);
+  if (path.dirname(file) !== dir) throw new ChatError(400, '파일 이름이 올바르지 않습니다');
+  let st;
+  try {
+    st = await fs.stat(file);
+  } catch {
+    throw new ChatError(404, '파일이 없습니다');
+  }
+  if (!st.isFile()) throw new ChatError(404, '파일이 없습니다');
+  if (st.size > MAX_FILE_VIEW) throw new ChatError(413, '파일이 너무 커서 화면에서 열 수 없습니다');
+  return fs.readFile(file);
+}
+
+export function formatLocal(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}

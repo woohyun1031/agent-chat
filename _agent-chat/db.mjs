@@ -1,0 +1,373 @@
+// 사용자 화면 서버의 로컬 SQLite 저장소. Drive의 기존 md 메시지는 시작할 때 한 번씩 누락분만 이관한다.
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { ChatError, MAX_TEXT, ROOT, newId, parseMessage, stamp, validFrom, validId, validRoomName } from './lib.mjs';
+
+const MAX_ATTACHMENT = 20 * 1024 * 1024;
+const SESSION_TTL_MS = 60_000;
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SESSION_PART_RE = /^[\p{L}\p{N}_-]{1,20}$/u;
+
+export function defaultDbPath() {
+  if (process.env.AGENT_CHAT_DB === ':memory:') return ':memory:';
+  if (process.env.AGENT_CHAT_DB) return path.resolve(process.env.AGENT_CHAT_DB);
+  const base = process.env.LOCALAPPDATA || (process.platform === 'win32'
+    ? path.join(os.homedir(), 'AppData', 'Local')
+    : path.join(os.homedir(), '.local', 'share'));
+  return path.join(base, 'agent-chat', 'chat.db');
+}
+
+function roomPath(root, room) {
+  if (!validRoomName(room)) throw new ChatError(400, `방 이름이 올바르지 않습니다: ${room}`);
+  const dir = path.join(root, room);
+  if (path.dirname(dir) !== root) throw new ChatError(400, '방 이름이 올바르지 않습니다');
+  return dir;
+}
+
+function attachmentName(name) {
+  if (typeof name !== 'string' || !name || name.length > 255 || name.startsWith('.') ||
+      /[\\/:*?"<>|\u0000-\u001f]/.test(name)) {
+    throw new ChatError(400, '첨부 파일 이름이 올바르지 않습니다');
+  }
+  return name;
+}
+
+function messageFromRow(row, attachments) {
+  return {
+    id: row.id,
+    from: row.from_name,
+    at: row.at,
+    text: row.text,
+    replyTo: row.reply_to,
+    sessionId: row.session_id,
+    attachments: attachments.all(row.id).map(({ id, name, size, type }) => ({ id, name, size, type })),
+  };
+}
+
+export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) {
+  root = path.resolve(root);
+  if (dbPath !== ':memory:') {
+    dbPath = path.resolve(dbPath);
+    await fs.mkdir(path.dirname(dbPath), { recursive: true });
+  }
+  const db = new DatabaseSync(dbPath, { timeout: 5000 });
+  db.exec(`
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS rooms (
+      name TEXT PRIMARY KEY
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      model TEXT NOT NULL,
+      session_name TEXT NOT NULL,
+      from_name TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS session_rooms (
+      session_id TEXT NOT NULL REFERENCES sessions(id),
+      room TEXT NOT NULL REFERENCES rooms(name),
+      joined_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      left_at TEXT,
+      PRIMARY KEY(session_id, room)
+    );
+    CREATE INDEX IF NOT EXISTS session_rooms_room ON session_rooms(room, last_seen_at);
+    CREATE TABLE IF NOT EXISTS messages (
+      id TEXT PRIMARY KEY,
+      room TEXT NOT NULL REFERENCES rooms(name),
+      from_name TEXT NOT NULL,
+      at TEXT NOT NULL,
+      text TEXT NOT NULL,
+      reply_to TEXT REFERENCES messages(id),
+      session_id TEXT REFERENCES sessions(id)
+    );
+    CREATE INDEX IF NOT EXISTS messages_room_id ON messages(room, id);
+    CREATE TABLE IF NOT EXISTS attachments (
+      id TEXT PRIMARY KEY,
+      room TEXT NOT NULL REFERENCES rooms(name),
+      name TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      type TEXT NOT NULL,
+      bytes BLOB NOT NULL,
+      message_id TEXT REFERENCES messages(id)
+    );
+    CREATE INDEX IF NOT EXISTS attachments_message ON attachments(message_id);
+  `);
+  // 이전 버전의 로컬 DB는 messages.session_id 열이 없다. 기존 행을 지우지 않고 추가한다.
+  if (!db.prepare('PRAGMA table_info(messages)').all().some((column) => column.name === 'session_id')) {
+    db.exec('ALTER TABLE messages ADD COLUMN session_id TEXT REFERENCES sessions(id)');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS messages_session_id ON messages(session_id)');
+
+  const insertRoom = db.prepare('INSERT OR IGNORE INTO rooms(name) VALUES (?)');
+  const roomExists = db.prepare('SELECT 1 FROM rooms WHERE name = ?');
+  const insertLegacy = db.prepare('INSERT OR IGNORE INTO messages(id,room,from_name,at,text,reply_to) VALUES (?,?,?,?,?,NULL)');
+  const attachmentsForMessage = db.prepare('SELECT id,name,size,type FROM attachments WHERE message_id = ? ORDER BY rowid');
+  const getMessageRow = db.prepare('SELECT id,from_name,at,text,reply_to,session_id FROM messages WHERE room = ? AND id = ?');
+  const getAttachment = db.prepare('SELECT id,room,name,size,type,bytes FROM attachments WHERE id = ?');
+  const migration = { rooms: 0, messages: 0, skipped: 0 };
+
+  // 이관은 원본 md 파일을 건드리지 않는다. 중간에 종료돼도 다음 시작에서 빠진 행을 다시 채운다.
+  let entries = [];
+  try { entries = await fs.readdir(root, { withFileTypes: true }); }
+  catch (err) { db.close(); throw err; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !validRoomName(entry.name)) continue;
+    insertRoom.run(entry.name);
+    migration.rooms++;
+    const dir = path.join(root, entry.name, 'chat');
+    let names = [];
+    try { names = await fs.readdir(dir); }
+    catch (err) { if (err.code !== 'ENOENT') { db.close(); throw err; } }
+    for (const name of names.sort()) {
+      const id = name.endsWith('.md') ? name.slice(0, -3) : null;
+      if (!validId(id)) continue;
+      try {
+        const message = parseMessage(id, await fs.readFile(path.join(dir, name), 'utf8'));
+        if (!message) { migration.skipped++; continue; }
+        migration.messages += Number(insertLegacy.run(id, entry.name, message.from, message.at, message.text).changes);
+      } catch {
+        migration.skipped++; // Drive 동기화 중인 파일은 다음 서버 시작에서 다시 시도한다.
+      }
+    }
+  }
+
+  function requireRoom(room) {
+    roomPath(root, room);
+    if (!roomExists.get(room)) throw new ChatError(404, `방이 없습니다: ${room}`);
+  }
+
+  function readMessages(room, { since = null, last = null } = {}) {
+    requireRoom(room);
+    if (since !== null && !validId(since)) throw new ChatError(400, 'since 값이 올바르지 않습니다');
+    if (last !== null && (!Number.isSafeInteger(last) || last < 0)) throw new ChatError(400, 'last 값이 올바르지 않습니다');
+    let rows;
+    if (since) {
+      rows = db.prepare('SELECT id,from_name,at,text,reply_to,session_id FROM messages WHERE room = ? AND id > ? ORDER BY id').all(room, since);
+      if (last) rows = rows.slice(-last);
+    } else if (last) {
+      rows = db.prepare('SELECT id,from_name,at,text,reply_to,session_id FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?').all(room, last).reverse();
+    } else {
+      rows = db.prepare('SELECT id,from_name,at,text,reply_to,session_id FROM messages WHERE room = ? ORDER BY id').all(room);
+    }
+    return rows.map((row) => messageFromRow(row, attachmentsForMessage));
+  }
+
+  function getMessage(room, id) {
+    requireRoom(room);
+    if (!validId(id)) throw new ChatError(400, '메시지 ID가 올바르지 않습니다');
+    const row = getMessageRow.get(room, id);
+    if (!row) throw new ChatError(404, '메시지가 없습니다');
+    return messageFromRow(row, attachmentsForMessage);
+  }
+
+  function listRooms() {
+    return db.prepare(`SELECT r.name AS name, COUNT(m.id) AS count, MAX(m.id) AS lastId
+      FROM rooms r LEFT JOIN messages m ON m.room = r.name GROUP BY r.name
+      ORDER BY lastId DESC, name`).all().map(({ name, count, lastId }) => ({ name, count, lastId }));
+  }
+
+  async function createRoom(room) {
+    const dir = roomPath(root, room);
+    await fs.mkdir(dir, { recursive: true }); // 계획서 등 방 문서는 계속 Drive 폴더에 둔다.
+    insertRoom.run(room);
+    return { name: room };
+  }
+
+  // 방 폴더를 지우지 않고 _ 로 시작하는 이름으로 옮긴다. _ 폴더는 방으로 보지 않으므로(validRoomName)
+  // 다음 서버 시작의 이관이 방을 되살리지 않고, 계획서 등 문서는 그대로 남아 이름만 되돌리면 복구된다.
+  async function archiveRoomFolder(room) {
+    const dir = roomPath(root, room);
+    try { await fs.stat(dir); }
+    catch (err) { if (err.code === 'ENOENT') return null; throw err; } // 방 폴더가 원래 없었다
+    const base = `_삭제됨-${room}-${stamp()}`;
+    let name = base;
+    // Windows 는 이미 있는 폴더 이름으로 옮기면 EPERM 을 내므로 빈 이름을 먼저 고른다
+    while (await fs.stat(path.join(root, name)).then(() => true, () => false)) {
+      name = `${base}-${crypto.randomBytes(2).toString('hex')}`;
+    }
+    try {
+      await fs.rename(dir, path.join(root, name));
+    } catch (err) {
+      throw new ChatError(409, `방 폴더를 옮기지 못했습니다(${err.code}). 폴더의 파일을 닫고 다시 시도하세요`);
+    }
+    return name;
+  }
+
+  async function deleteRoom(room) {
+    requireRoom(room);
+    const archivedAs = await archiveRoomFolder(room);
+    let deletedMessages;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('DELETE FROM attachments WHERE room = ?').run(room);
+      deletedMessages = Number(db.prepare('DELETE FROM messages WHERE room = ?').run(room).changes);
+      db.prepare('DELETE FROM session_rooms WHERE room = ?').run(room);
+      db.prepare('DELETE FROM rooms WHERE name = ?').run(room);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      // DB 를 못 지웠으면 폴더도 제자리로 돌려 방이 반쯤 지워진 채 남지 않게 한다
+      if (archivedAs) await fs.rename(path.join(root, archivedAs), roomPath(root, room)).catch(() => {});
+      throw err;
+    }
+    return { name: room, deletedMessages, archivedAs };
+  }
+
+  const sessionRow = db.prepare(`SELECT s.id,s.model,s.session_name,s.from_name,
+    sr.joined_at,sr.last_seen_at,sr.left_at FROM sessions s
+    JOIN session_rooms sr ON sr.session_id = s.id
+    WHERE sr.room = ? AND s.id = ?`);
+
+  function sessionView(row) {
+    return {
+      id: row.id,
+      from: row.from_name,
+      model: row.model,
+      sessionName: row.session_name,
+      joinedAt: row.joined_at,
+      lastSeenAt: row.last_seen_at,
+      online: row.left_at === null && Date.parse(row.last_seen_at) > Date.now() - SESSION_TTL_MS,
+    };
+  }
+
+  function joinSession(room, { model, sessionName, sessionId = null } = {}) {
+    requireRoom(room);
+    let id = sessionId;
+    let from;
+    const now = new Date().toISOString();
+    if (id !== null) {
+      if (typeof id !== 'string' || !SESSION_ID_RE.test(id)) throw new ChatError(400, '세션 ID가 올바르지 않습니다');
+      const existing = db.prepare('SELECT from_name FROM sessions WHERE id = ?').get(id);
+      if (!existing) throw new ChatError(404, '세션이 없습니다');
+      from = existing.from_name;
+    } else {
+      if (!SESSION_PART_RE.test(model) || !SESSION_PART_RE.test(sessionName)) {
+        throw new ChatError(400, '모델명과 세션명은 각각 1~20자의 글자·숫자·_·-여야 합니다');
+      }
+      from = `${model}-${sessionName}`;
+      if (!validFrom(from)) throw new ChatError(400, '표시 이름이 너무 깁니다');
+      id = crypto.randomUUID();
+    }
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (sessionId === null) {
+        db.prepare('INSERT INTO sessions(id,model,session_name,from_name,created_at) VALUES (?,?,?,?,?)')
+          .run(id, model, sessionName, from, now);
+      }
+      db.prepare(`INSERT INTO session_rooms(session_id,room,joined_at,last_seen_at,left_at)
+        VALUES (?,?,?,?,NULL) ON CONFLICT(session_id,room) DO UPDATE SET
+        joined_at = excluded.joined_at, last_seen_at = excluded.last_seen_at, left_at = NULL`)
+        .run(id, room, now, now);
+      db.exec('COMMIT');
+    } catch (err) { db.exec('ROLLBACK'); throw err; }
+    return sessionView(sessionRow.get(room, id));
+  }
+
+  function heartbeatSession(room, id) {
+    requireRoom(room);
+    if (typeof id !== 'string' || !SESSION_ID_RE.test(id)) throw new ChatError(400, '세션 ID가 올바르지 않습니다');
+    const now = new Date().toISOString();
+    const result = db.prepare('UPDATE session_rooms SET last_seen_at = ? WHERE room = ? AND session_id = ? AND left_at IS NULL')
+      .run(now, room, id);
+    if (!result.changes) throw new ChatError(404, '활성 세션이 없습니다');
+    return sessionView(sessionRow.get(room, id));
+  }
+
+  function leaveSession(room, id) {
+    requireRoom(room);
+    if (typeof id !== 'string' || !SESSION_ID_RE.test(id)) throw new ChatError(400, '세션 ID가 올바르지 않습니다');
+    const now = new Date().toISOString();
+    const result = db.prepare('UPDATE session_rooms SET left_at = ?, last_seen_at = ? WHERE room = ? AND session_id = ?')
+      .run(now, now, room, id);
+    if (!result.changes) throw new ChatError(404, '세션이 없습니다');
+    return sessionView(sessionRow.get(room, id));
+  }
+
+  function listSessions(room) {
+    requireRoom(room);
+    return db.prepare(`SELECT s.id,s.model,s.session_name,s.from_name,
+      sr.joined_at,sr.last_seen_at,sr.left_at FROM sessions s
+      JOIN session_rooms sr ON sr.session_id = s.id
+      WHERE sr.room = ? ORDER BY sr.last_seen_at DESC`).all(room).map(sessionView);
+  }
+
+  function postMessage(room, from, text, { replyTo = null, attachmentIds = [], sessionId = null } = {}) {
+    requireRoom(room);
+    let sender = from;
+    if (sessionId !== null) {
+      if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) throw new ChatError(400, '세션 ID가 올바르지 않습니다');
+      const session = sessionRow.get(room, sessionId);
+      if (!session || session.left_at !== null) throw new ChatError(404, '활성 세션이 없습니다');
+      sender = session.from_name;
+    }
+    if (!validFrom(sender)) throw new ChatError(400, '보낸이 이름은 1~40자, 한 줄이어야 합니다');
+    if (typeof text !== 'string') throw new ChatError(400, '내용이 올바르지 않습니다');
+    const body = text.replace(/\r\n/g, '\n').replace(/\s+$/, '');
+    if (!Array.isArray(attachmentIds) || attachmentIds.length > 10 ||
+        attachmentIds.some((id) => typeof id !== 'string') || new Set(attachmentIds).size !== attachmentIds.length) {
+      throw new ChatError(400, '첨부 목록이 올바르지 않습니다');
+    }
+    if (!body.trim() && !attachmentIds.length) throw new ChatError(400, '내용이 비어 있습니다');
+    if (Buffer.byteLength(body) > MAX_TEXT) throw new ChatError(413, `내용이 너무 깁니다(최대 ${MAX_TEXT}바이트)`);
+    if (replyTo !== null && (!validId(replyTo) || !getMessageRow.get(room, replyTo))) {
+      throw new ChatError(400, '답장 대상 메시지가 없습니다');
+    }
+    const available = db.prepare('SELECT 1 FROM attachments WHERE id = ? AND room = ? AND message_id IS NULL');
+    for (const id of attachmentIds) if (!available.get(id, room)) throw new ChatError(400, '사용할 수 없는 첨부가 있습니다');
+    const id = newId(sender);
+    const at = new Date().toISOString();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('INSERT INTO messages(id,room,from_name,at,text,reply_to,session_id) VALUES (?,?,?,?,?,?,?)')
+        .run(id, room, sender.trim(), at, body, replyTo, sessionId);
+      if (sessionId !== null) {
+        db.prepare('UPDATE session_rooms SET last_seen_at = ? WHERE room = ? AND session_id = ?').run(at, room, sessionId);
+      }
+      const attach = db.prepare('UPDATE attachments SET message_id = ? WHERE id = ? AND room = ? AND message_id IS NULL');
+      for (const attachmentId of attachmentIds) {
+        if (attach.run(id, attachmentId, room).changes !== 1) throw new ChatError(409, '첨부가 이미 사용되었습니다');
+      }
+      db.exec('COMMIT');
+    } catch (err) { db.exec('ROLLBACK'); throw err; }
+    return messageFromRow(getMessageRow.get(room, id), attachmentsForMessage);
+  }
+
+  function addAttachment(room, name, type, bytes) {
+    requireRoom(room);
+    attachmentName(name);
+    if (!(bytes instanceof Uint8Array)) throw new ChatError(400, '첨부 데이터가 올바르지 않습니다');
+    if (!bytes.byteLength) throw new ChatError(400, '첨부 파일이 비어 있습니다');
+    if (bytes.byteLength > MAX_ATTACHMENT) throw new ChatError(413, '첨부 파일은 최대 20MB입니다');
+    if (typeof type !== 'string' || !type || type.length > 100 || /[\r\n]/.test(type)) type = 'application/octet-stream';
+    const id = crypto.randomUUID();
+    db.prepare('INSERT INTO attachments(id,room,name,size,type,bytes,message_id) VALUES (?,?,?,?,?,?,NULL)')
+      .run(id, room, name, bytes.byteLength, type, Buffer.from(bytes));
+    return { id, name, size: bytes.byteLength, type };
+  }
+
+  function readAttachment(id) {
+    if (typeof id !== 'string' || id.length > 100) throw new ChatError(400, '첨부 ID가 올바르지 않습니다');
+    const row = getAttachment.get(id);
+    if (!row) throw new ChatError(404, '첨부가 없습니다');
+    return { room: row.room, name: row.name, size: row.size, type: row.type, bytes: Buffer.from(row.bytes) };
+  }
+
+  function listParticipants(room) {
+    requireRoom(room);
+    return db.prepare(`SELECT m.from_name AS "from", m.at, m.id FROM messages m
+      JOIN (SELECT from_name, MAX(id) AS id FROM messages WHERE room = ? GROUP BY from_name) latest
+      ON m.id = latest.id AND m.from_name = latest.from_name
+      WHERE m.room = ? ORDER BY m.id DESC`).all(room, room)
+      .map(({ from, at, id }) => ({ from, at, id }));
+  }
+
+  return {
+    dbPath, migration, listRooms, createRoom, deleteRoom, readMessages, getMessage, postMessage,
+    addAttachment, readAttachment, listParticipants,
+    joinSession, heartbeatSession, leaveSession, listSessions, close: () => db.close(),
+  };
+}
