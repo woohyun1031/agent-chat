@@ -662,8 +662,8 @@ function markSeen(room, id) {
 
 function renderRooms() {
   const items = state.rooms.map((r) => {
-    const li = el('li');
-    const b = el('button');
+    const li = el('li', 'room-item');
+    const b = el('button', 'room-btn');
     b.type = 'button';
     b.setAttribute('aria-current', String(r.name === state.room));
     b.title = r.lastId ? `메시지 ${r.count} · 마지막 ${idToDate(r.lastId).toLocaleString('ko-KR')}` : '메시지 없음';
@@ -675,7 +675,13 @@ function renderRooms() {
       if (n > 0) b.append(el('span', 'badge', n > 99 ? '99+' : String(n)));
     }
     b.addEventListener('click', () => selectRoom(r.name));
-    li.append(b);
+    // 휴지통: 항목에 마우스를 올리거나 포커스가 있을 때만 보인다(style.css .room-del)
+    const del = el('button', 'room-del', '🗑');
+    del.type = 'button';
+    del.title = `'${r.name}' 방 삭제`;
+    del.setAttribute('aria-label', `${r.name} 방 삭제`);
+    del.addEventListener('click', () => deleteRoom(r.name));
+    li.append(b, del);
     return li;
   });
   if (!items.length) items.push(el('li', 'side-empty', '방이 없습니다. + 로 만드세요.'));
@@ -690,6 +696,80 @@ async function loadRooms() {
   } catch (e) {
     setStatus(`방 목록을 못 읽었습니다: ${e.message}`, true);
   }
+}
+
+// 방 삭제: confirm → DELETE /api/rooms/:room. 메시지 · 첨부 · 접속 기록은 서버가 지우고, 방 문서 폴더는 _삭제됨-… 으로 이름만 바뀐다
+let deleting = false;
+async function deleteRoom(name) {
+  if (deleting) return;
+  if (!confirm(`'${name}' 대화방을 삭제할까요? 메시지·첨부는 지워지고, 방 문서 폴더는 _삭제됨-… 로 이름만 바뀝니다.`)) return;
+  deleting = true;
+  try {
+    const { archivedAs } = await api(`/api/rooms/${enc(name)}`, { method: 'DELETE' });
+    await dropRoom(name);
+    setStatus(archivedAs ? `'${name}' 삭제됨 · 문서 폴더: ${archivedAs}` : `'${name}' 삭제됨 · 문서 폴더 없음`);
+  } catch (e) {
+    if (e.status === 404) {
+      await dropRoom(name); // 다른 탭 · 다른 곳에서 이미 지웠다
+      setStatus(`이미 없는 방입니다: ${name}`, true);
+    } else {
+      // 409: 방 폴더를 다른 프로그램이 열고 있음(서버 문구에 안내 포함) · 400 · 403 등
+      setStatus(`'${name}' 삭제 실패 — ${e.message}`, true);
+    }
+  } finally {
+    deleting = false;
+  }
+  loadRooms(); // 서버 목록으로 맞춘다
+}
+
+// 지운 방을 화면 · 저장(읽음 · 초안)에서 빼고, 보던 방이면 다른 방으로 옮긴다(방이 없으면 빈 화면)
+async function dropRoom(name) {
+  delete state.seen[name];
+  delete state.seenCount[name];
+  delete state.drafts[name];
+  localStorage.setItem(LS_SEEN, JSON.stringify(state.seen));
+  localStorage.setItem(LS_SEEN_COUNT, JSON.stringify(state.seenCount));
+  localStorage.setItem(LS_DRAFT, JSON.stringify(state.drafts));
+  state.rooms = state.rooms.filter((r) => r.name !== name);
+  if (state.room !== name) {
+    renderRooms();
+    return;
+  }
+  clearTimeout(draftTimer);
+  resetComposer(); // 지운 방의 쓰다 만 글 · 첨부는 버린다(selectRoom 의 saveDraft 가 되살리지 않게 먼저)
+  const next = state.rooms[0]?.name;
+  if (next) await selectRoom(next);
+  else clearRoom();
+}
+
+// 고른 방 없음 — 처음 켰을 때 방이 없는 상태와 같다. 마지막 방을 지웠을 때 쓴다
+function clearRoom() {
+  state.gen++;
+  Object.assign(state, {
+    room: null,
+    unread: 0,
+    messages: [],
+    participants: [],
+    sessions: null,
+    sessionsError: '',
+    sessionOnline: null,
+    fetched: new Map(),
+    total: 0,
+  });
+  history.replaceState(null, '', location.pathname);
+  resetComposer();
+  setEnabled(false);
+  els.copyInvite.disabled = true;
+  els.toggleFiles.disabled = true;
+  closePanel();
+  els.title.textContent = '방을 고르세요';
+  els.jump.hidden = true;
+  rebuild({ keepScroll: false }); // room 이 없으니 화면을 비우고 끝난다
+  renderHits();
+  renderMeta();
+  renderTitle();
+  renderRooms();
+  renderPeople();
 }
 
 els.newRoom.addEventListener('click', async () => {

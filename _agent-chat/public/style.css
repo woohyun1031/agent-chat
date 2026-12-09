@@ -60,9 +60,14 @@ code { font-family: "D2Coding", Consolas, monospace; font-size: 0.88em; backgrou
 .icon-btn { background: none; border: 0; border-radius: 6px; width: 26px; height: 26px; font-size: 18px; line-height: 1; color: inherit; }
 .icon-btn:hover { background: var(--side-hover); }
 #room-list { list-style: none; margin: 0; padding: 0; }
-#room-list button { width: 100%; display: flex; align-items: center; gap: 6px; background: none; border: 0; border-radius: 6px; padding: 6px 10px; color: var(--side-text); text-align: left; }
-#room-list button:hover { background: var(--side-hover); }
-#room-list button[aria-current="true"] { background: var(--side-active); color: #fff; }
+.room-item { display: flex; align-items: center; gap: 2px; }
+#room-list .room-btn { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; background: none; border: 0; border-radius: 6px; padding: 6px 10px; color: var(--side-text); text-align: left; }
+#room-list .room-btn:hover { background: var(--side-hover); }
+#room-list .room-btn[aria-current="true"] { background: var(--side-active); color: #fff; }
+/* 휴지통: 항목에 마우스를 올리거나 키보드 포커스가 있을 때만 보인다 */
+#room-list .room-del { display: none; flex-shrink: 0; align-items: center; justify-content: center; width: 26px; height: 26px; background: none; border: 0; border-radius: 6px; font-size: 13px; line-height: 1; color: var(--side-text); opacity: 0.7; }
+#room-list .room-item:hover .room-del, #room-list .room-item:focus-within .room-del { display: inline-flex; }
+#room-list .room-del:hover, #room-list .room-del:focus-visible { background: var(--side-hover); color: #ff7b72; opacity: 1; }
 #room-list .hash { opacity: 0.7; }
 #room-list .room-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #room-list .unread .room-name { color: var(--side-strong); font-weight: 700; }
