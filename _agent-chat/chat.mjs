@@ -6,23 +6,26 @@
 //   node chat.mjs leave --room <방> --session-id <UUID>
 //   node chat.mjs status --room <방> --session-id <UUID> (--working "<임무>" | --blocked "<할 일>" | --idle)
 //   node chat.mjs mkroom --room <방>
-//   node chat.mjs read  --room <방> [--since <ID|NONE>] [--last <N>]
+//   node chat.mjs read  --room <방> [--session-id <UUID>] [--since <ID|NONE>] [--last <N>]
 //   node chat.mjs show  --room <방> --id <메시지 ID>
-//   node chat.mjs post  --room <방> (--from <이름> | --session-id <UUID>) (--text "<내용>" | --file <UTF-8 파일> | 표준 입력) [--reply-to <메시지 ID>]
+//   node chat.mjs post  --room <방> (--from <이름> | --session-id <UUID>) (--text "<내용>" | --file <UTF-8 파일> | 표준 입력) [--reply-to <메시지 ID>] [--based-on <ID>] [--force]
 //   node chat.mjs wait  --room <방> --me <이름> [--session-id <UUID>] [--since <ID|NONE>] [--mentions] [--timeout <분>] [--interval <초>] [--settle <초>]
+// --session-id 를 주면 서버가 읽음 위치를 기억한다: --since 없이 read · wait 하면 거기서부터, 받은 만큼 앞으로 옮긴다
 import fs from 'node:fs/promises';
 import {
   ChatError,
   formatLocal,
   shouldWakeForMessage,
   validId,
+  wakeFor,
 } from './lib.mjs';
 import {
   createRoom, getMessage, heartbeatSession, joinSession, leaveSession, listParticipants,
-  listRooms, listSessions, postMessage, readMessages, setSessionStatus,
+  listRooms, markRead, postMessage, readMessages, roomSessions, setSessionStatus,
 } from './api.mjs';
 
-const STATUS_LABEL = { waiting: '대기 중', working: '작업 중', blocked: '확인 대기', offline: '나감' };
+const STATUS_LABEL = { waiting: '대기 중', working: '작업 중', blocked: '확인 대기', unresponsive: '응답 없음', offline: '나감' };
+const STALE_EXIT = 3; // post 가 올리기 직전 검사에 걸렸을 때의 종료 코드
 let onWaitEnd = null; // wait 가 오류로 끝날 때 '기다림 끝'을 알리는 함수(cmdWait 가 채운다)
 
 const USAGE = `사용법:
@@ -32,12 +35,15 @@ const USAGE = `사용법:
   node chat.mjs leave --room <방> --session-id <UUID>
   node chat.mjs status --room <방> --session-id <UUID> (--working "<임무>" | --blocked "<할 일>" | --idle)
   node chat.mjs mkroom --room <방>
-  node chat.mjs read  --room <방> [--since <ID|NONE>] [--last <N, 기본 20>]
+  node chat.mjs read  --room <방> [--session-id <UUID>] [--since <ID|NONE>] [--last <N, 기본 20>]
   node chat.mjs show  --room <방> --id <메시지 ID>
-  node chat.mjs post  --room <방> (--from <이름> | --session-id <UUID>) (--text "<내용>" | --file <UTF-8 파일> | 표준 입력) [--reply-to <메시지 ID>]
+  node chat.mjs post  --room <방> (--from <이름> | --session-id <UUID>) (--text "<내용>" | --file <UTF-8 파일> | 표준 입력) [--reply-to <메시지 ID>] [--based-on <ID>] [--force]
   node chat.mjs wait  --room <방> --me <이름> [--session-id <UUID>] [--since <ID|NONE>] [--mentions] [--timeout <분, 기본 9>] [--interval <초, 기본 5>] [--settle <초, 기본 5>]
 
-출력 끝 줄의 "CURSOR <ID|NONE>" 를 다음 read · wait 의 --since 로 넘기면 새 메시지만 받습니다.`;
+출력 끝 줄의 "CURSOR <ID|NONE>" 를 다음 read · wait 의 --since 로 넘기면 새 메시지만 받습니다.
+--session-id 를 주면 서버가 읽음 위치를 기억하므로 --since 를 빼도 이어서 받습니다.
+post 가 "STALE <n>" 과 함께 종료 코드 3 으로 끝나면, 읽은 뒤에 사용자 글 · 나를 부른 글이 와서 올리지 않은 것입니다.
+출력된 새 글을 보고 다시 쓰거나(그냥 다시 post), 안 쓰거나, 그대로 올리려면 --force.`;
 
 function parseArgs(argv) {
   const opts = {};
@@ -102,21 +108,37 @@ async function cmdRooms() {
   for (const r of rooms) process.stdout.write(`${r.name}\t메시지 ${r.count}\t마지막 ${r.lastId ?? '-'}\n`);
 }
 
+// 내 세션(읽음 위치 · 세션명)과 방의 리더. 옛 서버 · 없는 세션이면 null
+async function sessionInfo(room, sessionId) {
+  const { sessions, leader } = await roomSessions(room);
+  return { self: sessions.find((s) => s.id === sessionId) ?? null, leader };
+}
+
+// 읽음 위치 갱신은 덤이다 — 옛 서버(경로 없음)여도 명령은 그대로 끝낸다
+async function saveCursor(room, sessionId, cursor) {
+  if (sessionId && cursor) await markRead(room, sessionId, cursor).catch(() => {});
+}
+
 async function cmdRead(opts) {
   const room = need(opts, 'room');
-  const s = since(opts);
+  const sessionId = opts['session-id'] === undefined ? null : need(opts, 'session-id');
+  let s = since(opts);
+  // --since 가 없으면 서버가 기억한 읽음 위치부터(처음이면 예전처럼 최근 --last 건)
+  if (s === undefined && sessionId) s = (await sessionInfo(room, sessionId)).self?.readCursor ?? undefined;
   const last = s === undefined ? num(opts, 'last', 20) : (opts.last === undefined ? null : num(opts, 'last', 20));
   const msgs = await readMessages(room, { since: s ?? null, last });
   printMessages(msgs);
   // 읽을 수 없는 파일 앞에서 멈춘 경우, 그 뒤 ID 로 커서를 뛰어넘지 않는다.
   const cursor = msgs.at(-1)?.id ?? s ?? null;
+  await saveCursor(room, sessionId, msgs.at(-1)?.id);
   process.stdout.write(`CURSOR ${cursor ?? 'NONE'}\n`);
 }
 
 async function cmdWho(opts) {
   const room = need(opts, 'room');
   const participants = await listParticipants(room);
-  const sessions = await listSessions(room);
+  const { sessions, leader } = await roomSessions(room);
+  if (leader) process.stdout.write(`리더: ${leader.from} (${STATUS_LABEL[leader.status] ?? leader.status})\n`);
   process.stdout.write('세션 상태 (wait · status 선언 기준)\n');
   for (const session of sessions) {
     // status 가 없는 옛 서버면 예전처럼 온라인 · 오프라인
@@ -135,12 +157,28 @@ async function cmdPost(opts) {
   const from = sessionId ? (typeof opts.from === 'string' ? opts.from : '') : need(opts, 'from');
   const replyTo = opts['reply-to'] === undefined ? null : need(opts, 'reply-to');
   if (replyTo && !validId(replyTo)) throw new ChatError(2, '--reply-to 값이 메시지 ID 형식이 아닙니다');
+  const basedOn = opts['based-on'] === undefined ? null : need(opts, 'based-on');
+  if (basedOn && !validId(basedOn)) throw new ChatError(2, '--based-on 값이 메시지 ID 형식이 아닙니다');
+  if (opts.force !== undefined && opts.force !== true) throw new ChatError(2, '--force 는 값 없는 플래그입니다');
   let text;
   if (typeof opts.text === 'string') text = opts.text;
   else if (typeof opts.file === 'string') text = await fs.readFile(opts.file, 'utf8');
   else text = await readStdin();
   text = text.replace(/^﻿/, '');
-  const msg = await postMessage(room, from, text, { replyTo, sessionId });
+  let msg;
+  try {
+    msg = await postMessage(room, from, text, { replyTo, sessionId, basedOn, force: opts.force === true });
+  } catch (err) {
+    const stale = err.extra?.stale;
+    if (err.status !== 409 || !Array.isArray(stale) || !stale.length) throw err;
+    // 올리기 직전 검사에 걸림: 새 글을 보여 주고, 본 것으로 읽음 위치를 옮긴다(다시 post 하면 이번엔 통과)
+    process.stdout.write(`STALE ${stale.length}\n`);
+    printMessages(stale);
+    process.stdout.write(`CURSOR ${stale.at(-1).id}\n`);
+    await saveCursor(room, sessionId, stale.at(-1).id);
+    process.exitCode = STALE_EXIT;
+    return;
+  }
   process.stdout.write(`POSTED ${msg.id} (${msg.text.split('\n').length}줄 · ${Buffer.byteLength(msg.text)}바이트)\n`);
 }
 
@@ -166,19 +204,27 @@ async function cmdWait(opts) {
   const settleMs = num(opts, 'settle', 5) * 1000;
   if (opts.mentions !== undefined && opts.mentions !== true) throw new ChatError(2, '--mentions 는 값 없는 플래그입니다');
   const s = since(opts);
-  let cursor = s === undefined ? ((await readMessages(room, { last: 1 })).at(-1)?.id ?? null) : s;
+  // 세션이 있으면 서버가 기억한 내 읽음 위치 · 세션명 · 방의 리더를 쓴다(옛 서버면 없음 — 예전 규칙대로)
+  let info = { self: null, leader: null };
+  if (sessionId) info = await sessionInfo(room, sessionId).catch(() => info);
+  // 시작 위치: --since > 읽음 위치 > 지금(마지막 메시지)
+  let cursor = s !== undefined ? s
+    : info.self?.readCursor ?? ((await readMessages(room, { last: 1 })).at(-1)?.id ?? null);
+  const names = [me, info.self?.sessionName, sessionId];
   const deadline = Date.now() + timeoutMs;
   let nextHeartbeat = 0;
   let skippedCount = 0;
   const skippedFrom = new Set();
 
+  // --mentions: 세션이 있으면 세션명 지목 · 리더 규칙(lib.mjs wakeFor), 없으면 예전처럼 이름 지목 + 모든 사용자 글
+  const addressedToMe = (message) => (sessionId
+    ? wakeFor(message, { names, sessionId, leader: info.leader })
+    : shouldWakeForMessage(message, me));
   const select = (messages, countSkipped = false) => {
     const selected = [];
     for (const message of messages) {
       if (sessionId ? message.sessionId === sessionId : message.from === me) continue;
-      const addressed = shouldWakeForMessage(message, me) ||
-        (sessionId !== null && shouldWakeForMessage(message, sessionId));
-      if (opts.mentions === undefined || addressed) selected.push(message);
+      if (opts.mentions === undefined || addressedToMe(message)) selected.push(message);
       else if (countSkipped) {
         skippedCount++;
         skippedFrom.add(message.from);
@@ -208,6 +254,10 @@ async function cmdWait(opts) {
     }
     const fresh = await readMessages(room, { since: cursor });
     if (fresh.length) {
+      // 사용자 글이 왔으면 리더가 바뀌었거나 나갔을 수 있으니 다시 확인한다
+      if (sessionId && opts.mentions !== undefined && fresh.some((m) => m.from === '사용자')) {
+        info.leader = (await roomSessions(room).catch(() => null))?.leader ?? info.leader;
+      }
       const selected = select(fresh);
       if (!selected.length) {
         select(fresh, true);
@@ -224,6 +274,7 @@ async function cmdWait(opts) {
         printSkipped();
         printMessages(visible);
         process.stdout.write(`CURSOR ${all.at(-1).id}\n`);
+        await saveCursor(room, sessionId, all.at(-1).id);
         await endWaiting();
         return;
       }
@@ -231,6 +282,7 @@ async function cmdWait(opts) {
     await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
   }
   printSkipped();
+  await saveCursor(room, sessionId, cursor);
   process.stdout.write(`TIMEOUT\nCURSOR ${cursor ?? 'NONE'}\n`);
 }
 

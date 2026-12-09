@@ -21,7 +21,8 @@ async function request(route, { method = 'GET', body } = {}) {
   let payload;
   try { payload = await response.json(); }
   catch { throw new ChatError(502, '채팅 서버 응답을 읽을 수 없습니다'); }
-  if (!response.ok) throw new ChatError(response.status, payload.error || `서버 오류 ${response.status}`);
+  // 응답 본문 전체를 extra 로 실어 보낸다(예: 409 의 stale 목록)
+  if (!response.ok) throw new ChatError(response.status, payload.error || `서버 오류 ${response.status}`, payload);
   return payload;
 }
 
@@ -40,8 +41,12 @@ export async function readMessages(room, { since = null, last = null } = {}) {
   return (await request(`${roomRoute(room)}/messages${query}`)).messages;
 }
 
-export async function postMessage(room, from, text, { replyTo = null, sessionId = null } = {}) {
-  return request(`${roomRoute(room)}/messages`, { method: 'POST', body: { from, text, replyTo, sessionId } });
+// basedOn: 이 글을 쓰며 본 마지막 메시지 ID(없으면 서버가 세션의 읽음 위치를 쓴다) · force: 직전 검사 건너뛰기
+export async function postMessage(room, from, text, { replyTo = null, sessionId = null, basedOn = null, force = false } = {}) {
+  const body = { from, text, replyTo, sessionId };
+  if (basedOn) body.basedOn = basedOn;
+  if (force) body.force = true;
+  return request(`${roomRoute(room)}/messages`, { method: 'POST', body });
 }
 
 export async function listParticipants(room) {
@@ -78,4 +83,15 @@ export async function leaveSession(room, id) {
 
 export async function listSessions(room) {
   return (await request(`${roomRoute(room)}/sessions`)).sessions;
+}
+
+// 세션 목록과 방의 리더({ sessionId, from, status } | null — 옛 서버면 null)
+export async function roomSessions(room) {
+  const { sessions, leader = null } = await request(`${roomRoute(room)}/sessions`);
+  return { sessions, leader };
+}
+
+// 읽음 위치를 cursor 까지 올린다(서버가 앞으로만 옮긴다)
+export async function markRead(room, id, cursor) {
+  return request(`${roomRoute(room)}/sessions/${encodeURIComponent(id)}/read`, { method: 'POST', body: { cursor } });
 }

@@ -151,12 +151,26 @@ test('상태: wait 중 대기 · 끝나면 작업 중 · 선언 우선 · 확인
   assert.throws(() => store.setSessionActivity(room, s.id, { activity: 'working', note: 3 }), /note/);
   assert.throws(() => store.heartbeatSession(room, s.id, { waiting: 'yes' }), /waiting/);
 
-  // 시간 경과: wait 가 신호 없이 죽으면 10분까지 작업 중, 선언도 10분 넘게 신호가 없으면 나감
+  // 시간 경과: wait 없이 2분까지 작업 중 · 10분까지 응답 없음, 선언도 10분 넘게 신호가 없으면 나감
   const sql = new DatabaseSync(dbPath);
   const agoMs = (ms) => sql.prepare('UPDATE session_rooms SET last_seen_at = ? WHERE session_id = ?')
     .run(new Date(Date.now() - ms).toISOString(), s.id);
-  agoMs(120_000);
+  // wait 가 신호 없이 죽으면(waiting 1 · 60초 넘음) 마지막 신호부터 2분은 작업 중, 10분까지 응답 없음
+  agoMs(90_000);
   assert.equal(store.listSessions(room)[0].status, 'working');
+  agoMs(3 * 60_000);
+  v = store.listSessions(room)[0];
+  assert.equal(v.status, 'unresponsive');
+  assert.equal(v.online, true);
+  assert.ok(v.activityAt);
+  // wait 가 끝났다고 알린 뒤(waiting 0) 다시 걸지 않아도 같다
+  store.heartbeatSession(room, s.id, { waiting: false });
+  agoMs(60_000);
+  assert.equal(store.listSessions(room)[0].status, 'working');
+  agoMs(5 * 60_000);
+  assert.equal(store.listSessions(room)[0].status, 'unresponsive');
+  agoMs(11 * 60_000);
+  assert.equal(store.listSessions(room)[0].status, 'offline');
   store.setSessionActivity(room, s.id, { activity: 'working', note: '긴 작업' });
   agoMs(11 * 60_000);
   v = store.listSessions(room)[0];

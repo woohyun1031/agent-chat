@@ -141,7 +141,11 @@ function messageBody(body) {
   }
   const replyTo = body.replyTo == null || body.replyTo === '' ? null : String(body.replyTo);
   if (replyTo && !validId(replyTo)) throw new ChatError(400, 'replyTo 값이 메시지 ID 형식이 아닙니다');
-  return { from: from.trim(), text, replyTo, attachmentIds, sessionId };
+  // 올리기 직전 검사: basedOn = 이 글을 쓰며 본 마지막 메시지 ID(없으면 세션의 읽음 위치), force = 검사 건너뛰기
+  const basedOn = body.basedOn == null || body.basedOn === '' ? null : String(body.basedOn);
+  if (basedOn && !validId(basedOn)) throw new ChatError(400, 'basedOn 값이 메시지 ID 형식이 아닙니다');
+  if (body.force !== undefined && typeof body.force !== 'boolean') throw new ChatError(400, 'force 는 true · false 여야 합니다');
+  return { from: from.trim(), text, replyTo, attachmentIds, sessionId, basedOn, force: body.force === true };
 }
 
 // 세션 참여 본문: { model, sessionName, sessionId? }
@@ -256,8 +260,11 @@ async function handle(req, res) {
       }
       if (req.method === 'POST') {
         const m = messageBody(await readJson(req));
+        // 409 { error, stale: [메시지…] } — 세션이 읽은 뒤에 우선 글(사용자 · 나 지목 · @all)이 있을 때(force 면 통과)
         const opts = { replyTo: m.replyTo, attachmentIds: m.attachmentIds };
         if (m.sessionId) opts.sessionId = m.sessionId;
+        if (m.basedOn) opts.basedOn = m.basedOn;
+        if (m.force) opts.force = true;
         const msg = await store.postMessage(room, m.from, m.text, opts);
         return send(res, 201, msg);
       }
@@ -272,24 +279,33 @@ async function handle(req, res) {
 
     // 에이전트 세션: 참여 · 확인 신호 · 상태 선언 · 나가기 · 목록
     //   GET  /api/rooms/:room/sessions                 → { sessions: [{ id, from, model, sessionName, joinedAt, lastSeenAt,
-    //                                                       online, status, note, activityAt }] }
-    //        status = waiting(대기 중) · working(작업 중) · blocked(확인 대기) · offline(나감), online = status !== offline
+    //                                                       online, status, note, activityAt, readCursor }],
+    //                                                       leader: { sessionId, from, status, declaredIn } | null }
+    //        status = waiting(대기 중) · working(작업 중) · blocked(확인 대기) · unresponsive(응답 없음) · offline(나감),
+    //        online = status !== offline
     //   POST /api/rooms/:room/sessions                 { model, sessionName, sessionId? } → 201 세션
     //   POST /api/rooms/:room/sessions/:id/heartbeat   { waiting?: true|false } → 세션 (waiting 생략 = 옛 CLI)
     //   POST /api/rooms/:room/sessions/:id/status      { activity: 'working'|'blocked'|null, note?: 문자열(40자) } → 세션
+    //   POST /api/rooms/:room/sessions/:id/read        { cursor: 메시지 ID } → 세션 (읽음 위치는 앞으로만 간다)
     //   POST /api/rooms/:room/sessions/:id/leave       → 세션
     if (parts[3] === 'sessions') {
       if (parts.length === 4 && req.method === 'GET') {
-        return send(res, 200, { sessions: await storeFn('listSessions')(room) });
+        const leader = typeof store.roomLeader === 'function' ? await store.roomLeader(room) : null;
+        return send(res, 200, { sessions: await storeFn('listSessions')(room), leader });
       }
       if (parts.length === 4 && req.method === 'POST') {
         const s = sessionBody(await readJson(req));
         return send(res, 201, await storeFn('joinSession')(room, s));
       }
-      if (parts.length === 6 && req.method === 'POST' && ['heartbeat', 'leave', 'status'].includes(parts[5])) {
+      if (parts.length === 6 && req.method === 'POST' && ['heartbeat', 'leave', 'status', 'read'].includes(parts[5])) {
         const body = await readJson(req); // 본문은 비워도 되지만, 다른 사이트의 단순 폼 전송을 막으려고 JSON 형식은 요구한다
         const id = sessionParam(decode(parts[4]));
         if (parts[5] === 'leave') return send(res, 200, await storeFn('leaveSession')(room, id));
+        if (parts[5] === 'read') {
+          const cursor = typeof body.cursor === 'string' ? body.cursor : '';
+          if (!validId(cursor)) throw new ChatError(400, 'cursor 값이 메시지 ID 형식이 아닙니다');
+          return send(res, 200, await storeFn('markRead')(room, id, cursor));
+        }
         if (parts[5] === 'heartbeat') {
           if (body.waiting !== undefined && typeof body.waiting !== 'boolean') {
             throw new ChatError(400, 'waiting 은 true · false 여야 합니다');
@@ -343,7 +359,8 @@ const server = http.createServer((req, res) => {
     if (status === 500) console.error(err);
     if (res.headersSent) return res.destroy();
     // 다 읽지 않은 업로드 본문이 남아 있으면 응답 뒤 연결을 닫는다
-    send(res, status, { error: err instanceof ChatError ? err.message : '서버 오류' }, undefined, { Connection: 'close' });
+    const extra = err instanceof ChatError && err.extra ? err.extra : {};
+    send(res, status, { ...extra, error: err instanceof ChatError ? err.message : '서버 오류' }, undefined, { Connection: 'close' });
   });
 });
 

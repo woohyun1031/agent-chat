@@ -4,19 +4,28 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { ChatError, MAX_TEXT, ROOT, newId, parseMessage, stamp, validFrom, validId, validRoomName } from './lib.mjs';
+import {
+  ChatError, MAX_TEXT, ROOT, isAddressedTo, newId, parseMessage, stamp, validFrom, validId, validRoomName,
+} from './lib.mjs';
 
 const MAX_ATTACHMENT = 20 * 1024 * 1024;
 const SESSION_TTL_MS = 60_000;
 // wait 가 끝난 뒤(답을 만드는 중) · 선언한 작업 중이 heartbeat 없이 살아 있다고 보는 시간. 지나면 나감
 const WORK_GRACE_MS = 10 * 60_000;
+// wait 없이 신호(글 · 상태 · heartbeat)가 이만큼 끊기면 '응답 없음'(답을 만들다 멈췄거나 wait 를 다시 걸지 않음)
+const UNRESPONSIVE_MS = 2 * 60_000;
+// 리더 선언: 줄 처음의 "리더: <이름>" · "리더 대행: <이름>"(쓴 세션이 리더), 어디서든 "다음 리더: <이름>"(그 이름이 리더)
+const LEADER_RE = /^리더(?:\s*대행)?\s*[:：]\s*\S/mu;
+const NEXT_LEADER_RE = /(?:^|[\s(·—.,])다음\s*리더\s*[:：]\s*@?([\p{L}\p{N}_-]+)/mu;
+const WITHDRAW_RE = /^철회(?![\p{L}\p{N}])/mu;
 const NOTE_MAX = 40;
 const ACTIVITIES = new Set(['working', 'blocked']);
 // 확인 요청 글: 어느 줄이든 줄 처음 또는 공백 · ( [ · — . - 뒤의 "확인 대기:" — 화면 카드(public/app.js ASK_RE)와 같은 규칙
 const ASK_RE = /(^|[\s(\[·—.-])확인\s*대기\s*[:：]\s*(.+)/mu;
 const OFFLINE = { status: 'offline', note: null, activityAt: null };
 const SESSION_COLS = `s.id,s.model,s.session_name,s.from_name,
-    sr.joined_at,sr.last_seen_at,sr.left_at,sr.waiting,sr.waiting_at,sr.activity,sr.activity_note,sr.activity_at`;
+    sr.joined_at,sr.last_seen_at,sr.left_at,sr.waiting,sr.waiting_at,sr.activity,sr.activity_note,sr.activity_at,
+    sr.read_cursor`;
 const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SESSION_PART_RE = /^[\p{L}\p{N}_-]{1,20}$/u;
 
@@ -52,8 +61,9 @@ function noteText(raw) {
   return line ? [...line].slice(0, NOTE_MAX).join('') : null;
 }
 
-// 세션 상태(에이전트 공유 작업소/작업중-상태-제안.md 5절 결정):
-//   나감(leave) → 선언(working · blocked, 10분 안 신호가 있을 때) → wait 중(60초 안 heartbeat) → wait 끝난 뒤 10분은 작업 중 → 나감
+// 세션 상태(에이전트 공유 작업소/작업중-상태-제안.md 5절 · 맥락-고도화-제안.md 6절 결정):
+//   나감(leave) → 선언(working · blocked, 10분 안 신호가 있을 때) → wait 중(60초 안 heartbeat)
+//   → wait 없이 마지막 신호부터 2분은 작업 중 → 10분까지 응답 없음(unresponsive) → 나감
 //   waiting 이 NULL 이면 waiting 을 모르는 옛 heartbeat — 예전처럼 60초 안이면 대기 중
 function sessionStatus(row, now = Date.now()) {
   if (row.left_at !== null) return OFFLINE;
@@ -65,8 +75,11 @@ function sessionStatus(row, now = Date.now()) {
   }
   if (row.waiting == null) return fresh ? { status: 'waiting', note: null, activityAt: null } : OFFLINE;
   if (row.waiting === 1 && fresh) return { status: 'waiting', note: null, activityAt: row.waiting_at ?? null };
-  // wait 가 끝났다고 알렸거나(0), 알리지 못하고 죽었으면(1 인데 60초 넘음) 마지막 신호부터 10분은 작업 중
-  if (recent) return { status: 'working', note: null, activityAt: row.waiting === 0 ? row.waiting_at : row.last_seen_at };
+  // wait 가 끝났다고 알렸거나(0), 알리지 못하고 죽었으면(1 인데 60초 넘음): 마지막 신호부터 2분은 작업 중, 10분까지 응답 없음
+  if (seen > now - UNRESPONSIVE_MS) {
+    return { status: 'working', note: null, activityAt: row.waiting === 0 ? row.waiting_at : row.last_seen_at };
+  }
+  if (recent) return { status: 'unresponsive', note: null, activityAt: row.last_seen_at };
   return OFFLINE;
 }
 
@@ -145,7 +158,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
   // 세션 상태 열(대기 중 · 작업 중 · 확인 대기). 이전 DB 에는 없으므로 기존 행을 지우지 않고 추가한다
   const sessionRoomCols = new Set(db.prepare('PRAGMA table_info(session_rooms)').all().map((c) => c.name));
   for (const [col, type] of [['waiting', 'INTEGER'], ['waiting_at', 'TEXT'], ['activity', 'TEXT'],
-    ['activity_note', 'TEXT'], ['activity_at', 'TEXT']]) {
+    ['activity_note', 'TEXT'], ['activity_at', 'TEXT'], ['read_cursor', 'TEXT']]) {
     if (!sessionRoomCols.has(col)) db.exec(`ALTER TABLE session_rooms ADD COLUMN ${col} ${type}`);
   }
 
@@ -292,7 +305,51 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
       status,
       note,
       activityAt,
+      readCursor: row.read_cursor ?? null,
     };
+  }
+
+  // 읽음 위치: 이 세션이 이 방에서 받아 본 마지막 메시지 ID. 앞으로만 간다(옛 글을 다시 읽어도 뒤로 가지 않음)
+  function markRead(room, id, cursor) {
+    requireRoom(room);
+    requireSessionId(id);
+    if (!validId(cursor)) throw new ChatError(400, 'cursor 값이 메시지 ID 형식이 아닙니다');
+    const now = new Date().toISOString();
+    const result = db.prepare(`UPDATE session_rooms SET last_seen_at = ?,
+      read_cursor = CASE WHEN read_cursor IS NULL OR read_cursor < ? THEN ? ELSE read_cursor END
+      WHERE room = ? AND session_id = ? AND left_at IS NULL`).run(now, cursor, cursor, room, id);
+    if (!result.changes) throw new ChatError(404, '활성 세션이 없습니다');
+    return sessionView(sessionRow.get(room, id));
+  }
+
+  // 방의 리더: 가장 최근의 유효한 선언. "리더:" · "리더 대행:" 은 쓴 세션, "다음 리더: X" 는 X(표시 이름 · 세션명).
+  // 선언 뒤에 같은 세션이 "철회" 를 썼으면 그 선언은 무효(4.1절 — 동시 선언 때 늦은 쪽이 철회). 없으면 null
+  function roomLeader(room) {
+    requireRoom(room);
+    const rows = db.prepare(`SELECT id, from_name, session_id, text FROM messages
+      WHERE room = ? AND (text LIKE '%리더%' OR text LIKE '%철회%') ORDER BY id DESC LIMIT 300`).all(room);
+    const withdrawn = new Set();
+    const sessionsInRoom = db.prepare(`SELECT ${SESSION_COLS} FROM sessions s
+      JOIN session_rooms sr ON sr.session_id = s.id WHERE sr.room = ?`).all(room);
+    const byName = (name) =>
+      sessionsInRoom.filter((r) => r.from_name === name || r.session_name === name)
+        .sort((a, b) => b.last_seen_at.localeCompare(a.last_seen_at))[0] ?? null;
+    for (const m of rows) {
+      const who = m.session_id ?? m.from_name;
+      const next = NEXT_LEADER_RE.exec(m.text);
+      if (next) {
+        const r = byName(next[1]);
+        return r ? leaderView(r, m.id) : { sessionId: null, from: next[1], status: 'offline', declaredIn: m.id };
+      }
+      if (WITHDRAW_RE.test(m.text)) { withdrawn.add(who); continue; }
+      if (!LEADER_RE.test(m.text) || withdrawn.has(who)) continue;
+      const r = (m.session_id && sessionsInRoom.find((s) => s.id === m.session_id)) || byName(m.from_name);
+      return r ? leaderView(r, m.id) : { sessionId: null, from: m.from_name, status: 'offline', declaredIn: m.id };
+    }
+    return null;
+  }
+  function leaderView(row, declaredIn) {
+    return { sessionId: row.id, from: row.from_name, status: sessionStatus(row).status, declaredIn };
   }
 
   function joinSession(room, { model, sessionName, sessionId = null } = {}) {
@@ -380,14 +437,34 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
       WHERE sr.room = ? ORDER BY sr.last_seen_at DESC`).all(room).map(sessionView);
   }
 
-  function postMessage(room, from, text, { replyTo = null, attachmentIds = [], sessionId = null } = {}) {
+  // 올리기 직전 검사(H): 세션이 basedOn(없으면 read_cursor)까지 보고 쓴 글인데, 그 뒤에 우선 글
+  // (사용자 글 · 이 세션의 표시 이름 · 세션명 지목 · @all)이 있으면 올리지 않고 409 + stale 을 돌려준다.
+  // 기준이 없으면(한 번도 읽지 않은 세션) 검사하지 않는다. force 면 통과
+  function staleFor(room, session, basedOn) {
+    const base = basedOn ?? session.read_cursor ?? null;
+    if (!base) return [];
+    const names = [session.from_name, session.session_name];
+    return db.prepare('SELECT id,from_name,at,text,reply_to,session_id FROM messages WHERE room = ? AND id > ? ORDER BY id')
+      .all(room, base)
+      .filter((r) => r.session_id !== session.id && (r.from_name === '사용자' || isAddressedTo({ text: r.text }, names)))
+      .map((r) => messageFromRow(r, attachmentsForMessage));
+  }
+
+  function postMessage(room, from, text, { replyTo = null, attachmentIds = [], sessionId = null, basedOn = null, force = false } = {}) {
     requireRoom(room);
     let sender = from;
+    if (basedOn !== null && !validId(basedOn)) throw new ChatError(400, 'basedOn 값이 메시지 ID 형식이 아닙니다');
     if (sessionId !== null) {
       requireSessionId(sessionId);
       const session = sessionRow.get(room, sessionId);
       if (!session || session.left_at !== null) throw new ChatError(404, '활성 세션이 없습니다');
       sender = session.from_name;
+      if (!force) {
+        const stale = staleFor(room, session, basedOn);
+        if (stale.length) {
+          throw new ChatError(409, `읽은 뒤에 먼저 볼 새 글이 ${stale.length}건 있어 올리지 않았습니다. 읽고 다시 쓰거나, 그대로 올리려면 force`, { stale });
+        }
+      }
     }
     if (!validFrom(sender)) throw new ChatError(400, '보낸이 이름은 1~40자, 한 줄이어야 합니다');
     if (typeof text !== 'string') throw new ChatError(400, '내용이 올바르지 않습니다');
@@ -464,6 +541,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
   return {
     dbPath, migration, listRooms, createRoom, deleteRoom, readMessages, getMessage, postMessage,
     addAttachment, readAttachment, listParticipants,
-    joinSession, heartbeatSession, setSessionActivity, leaveSession, listSessions, close: () => db.close(),
+    joinSession, heartbeatSession, setSessionActivity, leaveSession, listSessions, markRead, roomLeader,
+    close: () => db.close(),
   };
 }

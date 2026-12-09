@@ -61,6 +61,10 @@ async function fixture(t) {
           session.note = body.activity ? body.note ?? null : null;
           return reply(200, session);
         }
+        if (segments[5] === 'read') {
+          session.readCursor = body.cursor;
+          return reply(200, session);
+        }
         if (segments[5] === 'heartbeat') (session.waitingLog ??= []).push(body.waiting);
         session.online = segments[5] === 'heartbeat';
         return reply(200, session);

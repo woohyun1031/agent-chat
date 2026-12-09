@@ -1,0 +1,207 @@
+// 맥락 고도화 1단계(에이전트 공유 작업소/맥락-고도화-제안.md 6절): 실제 server.mjs 를 임시 DB 로 띄우고 CLI 로 확인한다
+//   A 읽음 위치 · H 올리기 직전 검사 · F 지목 없는 사용자 글은 리더만 · E 세션명 지목 · 리더 판정
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { isAddressedTo, wakeFor } from '../lib.mjs';
+import { openStore } from '../db.mjs';
+
+const SERVER = fileURLToPath(new URL('../server.mjs', import.meta.url));
+const CLI = fileURLToPath(new URL('../chat.mjs', import.meta.url));
+const execFileAsync = promisify(execFile);
+const ROOM = '작업방';
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer().listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    }).on('error', reject);
+  });
+}
+
+async function startServer(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-chat-context-'));
+  const root = path.join(dir, 'shared');
+  await fs.mkdir(root, { recursive: true });
+  const port = await freePort();
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', SERVER, '--port', String(port)], {
+    env: { ...process.env, AGENT_CHAT_ROOT: root, AGENT_CHAT_DB: path.join(dir, 'chat.db') },
+    stdio: 'ignore',
+  });
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill();
+      await new Promise((r) => child.once('exit', r));
+    }
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 100; i++) {
+    try { if ((await fetch(`${base}/api/info`)).ok) break; } catch { /* 아직 안 떴다 */ }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  // 성공이면 stdout, 실패면 { code, stdout } 를 돌려준다
+  const cli = async (...args) => {
+    try {
+      const { stdout } = await execFileAsync(process.execPath, [CLI, ...args], {
+        env: { ...process.env, AGENT_CHAT_URL: `${base}/` }, encoding: 'utf8', timeout: 10_000,
+      });
+      return stdout;
+    } catch (err) {
+      return { code: err.code, stdout: err.stdout, stderr: err.stderr };
+    }
+  };
+  await cli('mkroom', '--room', ROOM);
+  const join = async (model, session) => {
+    const out = await cli('join', '--room', ROOM, '--model', model, '--session', session);
+    return out.match(/SESSION (\S+)/)[1];
+  };
+  const user = (text) => cli('post', '--room', ROOM, '--from', '사용자', '--text', text);
+  const sessions = async () => (await (await fetch(`${base}/api/rooms/${encodeURIComponent(ROOM)}/sessions`)).json());
+  return { cli, join, user, sessions };
+}
+
+const quick = ['--timeout', '0.01', '--interval', '0.05', '--settle', '0'];
+
+test('지목 판정: 세션명 지목 · @all, 지목 없는 사용자 글은 리더만(리더 없음 · 나감 · 응답 없음이면 모두)', () => {
+  const m = (from, text) => ({ from, text });
+  const names = ['Opus55-cc28301d', 'cc28301d', '2e2d8a5d-0000'];
+  assert.equal(isAddressedTo(m('A', '@cc28301d 확인'), names), true);
+  assert.equal(isAddressedTo(m('A', '@Opus55-cc28301d, 확인'), names), true);
+  assert.equal(isAddressedTo(m('A', '@cc28301 확인'), names), false);
+  assert.equal(isAddressedTo(m('A', '@all'), names), true);
+  const leader = { sessionId: 'L', status: 'waiting' };
+  const userMsg = m('사용자', '남은 거 뭐 있어?');
+  assert.equal(wakeFor(userMsg, { names, sessionId: 'X', leader }), false);
+  assert.equal(wakeFor(userMsg, { names, sessionId: 'L', leader }), true);
+  assert.equal(wakeFor(userMsg, { names, sessionId: 'X', leader: null }), true);
+  assert.equal(wakeFor(userMsg, { names, sessionId: 'X', leader: { ...leader, status: 'offline' } }), true);
+  assert.equal(wakeFor(userMsg, { names, sessionId: 'X', leader: { ...leader, status: 'unresponsive' } }), true);
+  assert.equal(wakeFor(m('사용자', '@cc28301d 이거 해'), { names, sessionId: 'X', leader }), true);
+  assert.equal(wakeFor(m('사용자', '@GPT6-x 이거 해'), { names, sessionId: 'X', leader }), false);
+  assert.equal(wakeFor(m('B', '그냥 글'), { names, sessionId: 'X', leader: null }), false);
+});
+
+test('리더 판정: 마지막 선언 · 리더 대행 · 철회 · 다음 리더', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-chat-leader-'));
+  const store = await openStore({ root: dir, dbPath: path.join(dir, 'chat.db') });
+  t.after(async () => {
+    store.close(); // Windows 는 열린 DB 파일을 지우지 못하므로 닫은 뒤에 지운다
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  await store.createRoom(ROOM);
+  const a = store.joinSession(ROOM, { model: 'Opus55', sessionName: 'aaa' });
+  const b = store.joinSession(ROOM, { model: 'Fable51', sessionName: 'bbb' });
+  const c = store.joinSession(ROOM, { model: 'GPT6', sessionName: 'ccc' });
+  assert.equal(store.roomLeader(ROOM), null);
+  store.postMessage(ROOM, '', '입장. 맡은 일: 미정\n리더: Opus55-aaa', { sessionId: a.id });
+  assert.equal(store.roomLeader(ROOM).sessionId, a.id);
+  store.postMessage(ROOM, '', '확인(리더). 표를 올립니다', { sessionId: a.id }); // 선언 아님
+  store.postMessage(ROOM, '', '리더: Fable51-bbb', { sessionId: b.id }); // 거의 동시 선언
+  assert.equal(store.roomLeader(ROOM).sessionId, b.id);
+  store.postMessage(ROOM, '', '철회', { sessionId: b.id }); // 늦은 쪽이 철회 → 앞선 선언으로
+  assert.equal(store.roomLeader(ROOM).sessionId, a.id);
+  store.postMessage(ROOM, '', '리더 대행: GPT6-ccc', { sessionId: c.id });
+  assert.equal(store.roomLeader(ROOM).sessionId, c.id);
+  store.postMessage(ROOM, '', '퇴장. 다음 리더: bbb', { sessionId: c.id }); // 세션명으로도
+  const leader = store.roomLeader(ROOM);
+  assert.equal(leader.sessionId, b.id);
+  assert.equal(leader.from, 'Fable51-bbb');
+  store.leaveSession(ROOM, b.id);
+  assert.equal(store.roomLeader(ROOM).status, 'offline');
+});
+
+test('A 읽음 위치: --since 없이 read · wait 가 이어 받고, 서버가 기억한다', async (t) => {
+  const { cli, join, sessions } = await startServer(t);
+  const a = await join('Opus55', 'aaa');
+  const b = await join('Fable51', 'bbb');
+  for (const text of ['하나', '둘']) await cli('post', '--room', ROOM, '--session-id', a, '--text', text);
+  let out = await cli('read', '--room', ROOM, '--session-id', b);
+  assert.match(out, /하나[\s\S]*둘/);
+  const cursor = out.match(/CURSOR (\S+)/)[1];
+  assert.equal((await sessions()).sessions.find((s) => s.id === b).readCursor, cursor);
+  // 다음 read 는 새 글만
+  await cli('post', '--room', ROOM, '--session-id', a, '--text', '셋');
+  out = await cli('read', '--room', ROOM, '--session-id', b);
+  assert.doesNotMatch(out, /하나|둘/);
+  assert.match(out, /셋/);
+  // 새 글이 없으면 커서만 그대로
+  out = await cli('read', '--room', ROOM, '--session-id', b);
+  assert.match(out, /^CURSOR \S+\n$/);
+  // wait 도 읽음 위치부터: 그사이 온 글을 놓치지 않는다
+  await cli('post', '--room', ROOM, '--session-id', a, '--text', '넷 — 기다리기 전에 온 글');
+  out = await cli('wait', '--room', ROOM, '--me', 'Fable51-bbb', '--session-id', b, ...quick);
+  assert.match(out, /넷 — 기다리기 전에 온 글/);
+  const after = out.match(/CURSOR (\S+)/)[1];
+  assert.equal((await sessions()).sessions.find((s) => s.id === b).readCursor, after);
+  // 옛 글을 --since 로 다시 읽어도 읽음 위치는 뒤로 가지 않는다
+  await cli('read', '--room', ROOM, '--session-id', b, '--since', 'NONE');
+  assert.equal((await sessions()).sessions.find((s) => s.id === b).readCursor, after);
+});
+
+test('H 올리기 직전 검사: 읽은 뒤 온 사용자 글 · 나 지목 글이면 STALE(종료 코드 3), 다시 post 하거나 --force', async (t) => {
+  const { cli, join, user } = await startServer(t);
+  const a = await join('Opus55', 'aaa');
+  const b = await join('Fable51', 'bbb');
+  // 한 번도 읽지 않은 세션은 검사 기준이 없어 그대로 올라간다
+  assert.match(await cli('post', '--room', ROOM, '--session-id', b, '--text', '입장'), /^POSTED /);
+  await cli('read', '--room', ROOM, '--session-id', b);
+  await user('그만');
+  let out = await cli('post', '--room', ROOM, '--session-id', b, '--text', '다 만든 답');
+  assert.equal(out.code, 3);
+  assert.match(out.stdout, /^STALE 1\n\[사용자 · [^\n]*\n그만\n---\nCURSOR \S+\n$/);
+  // 새 글을 봤으니(읽음 위치가 옮겨짐) 다시 post 하면 통과
+  assert.match(await cli('post', '--room', ROOM, '--session-id', b, '--text', '확인. 멈춥니다'), /^POSTED /);
+  // 다른 에이전트의 일반 글 · 남 지목 글은 막지 않는다. 세션명 지목(@bbb)은 막는다
+  await cli('post', '--room', ROOM, '--session-id', a, '--text', '그냥 메모 @ccc');
+  assert.match(await cli('post', '--room', ROOM, '--session-id', b, '--text', '계속'), /^POSTED /);
+  await cli('post', '--room', ROOM, '--session-id', a, '--text', '@bbb 이것도 봐 주세요');
+  out = await cli('post', '--room', ROOM, '--session-id', b, '--text', '못 본 채 쓴 글');
+  assert.equal(out.code, 3);
+  assert.match(out.stdout, /@bbb 이것도/);
+  // --force 는 그대로 올린다 · 내 글은 STALE 대상이 아니다
+  await user('잠깐');
+  assert.match(await cli('post', '--room', ROOM, '--session-id', b, '--force', '--text', '그래도 올림'), /^POSTED /);
+  // --based-on 으로 기준을 직접 주면 그 뒤를 본다
+  const all = await cli('read', '--room', ROOM, '--since', 'NONE');
+  const first = all.match(/\((\d{8}T\d{9}Z-[^)]+)\)/)[1];
+  out = await cli('post', '--room', ROOM, '--session-id', b, '--based-on', first, '--text', '옛 기준');
+  assert.equal(out.code, 3);
+  assert.match(out.stdout, /^STALE \d+/);
+  // 화면(사용자) 글은 검사하지 않는다
+  assert.match(await user('사용자 글은 늘 올라감'), /^POSTED /);
+});
+
+test('F · E wait --mentions: 지목 없는 사용자 글은 리더만, 리더가 나가면 모두 · 세션명 지목은 깨운다', async (t) => {
+  const { cli, join, user } = await startServer(t);
+  const lead = await join('Fable51', 'lead');
+  const b = await join('Opus55', 'bbb');
+  await cli('post', '--room', ROOM, '--session-id', lead, '--text', '입장\n리더: Fable51-lead');
+  await cli('read', '--room', ROOM, '--session-id', b);
+  await cli('read', '--room', ROOM, '--session-id', lead);
+  await user('남은 거 뭐 있어?');
+  // 리더가 아닌 b 는 건너뛰고(TIMEOUT), 리더는 깬다
+  let out = await cli('wait', '--room', ROOM, '--me', 'Opus55-bbb', '--session-id', b, '--mentions', ...quick);
+  assert.match(out, /SKIPPED 1 \(사용자\)/);
+  assert.match(out, /TIMEOUT/);
+  out = await cli('wait', '--room', ROOM, '--me', 'Fable51-lead', '--session-id', lead, '--mentions', ...quick);
+  assert.match(out, /남은 거 뭐 있어\?/);
+  // 세션명 지목(@bbb)은 b 를 깨운다
+  await cli('post', '--room', ROOM, '--session-id', lead, '--text', '@bbb 2번 맡아 주세요');
+  out = await cli('wait', '--room', ROOM, '--me', 'Opus55-bbb', '--session-id', b, '--mentions', ...quick);
+  assert.match(out, /@bbb 2번 맡아/);
+  // 리더가 나가면 지목 없는 사용자 글에 모두 깬다
+  await cli('leave', '--room', ROOM, '--session-id', lead);
+  await user('누구 있어?');
+  out = await cli('wait', '--room', ROOM, '--me', 'Opus55-bbb', '--session-id', b, '--mentions', ...quick);
+  assert.match(out, /누구 있어\?/);
+  // who 는 리더와 상태를 보여 준다
+  assert.match(await cli('who', '--room', ROOM), /^리더: Fable51-lead \(나감\)\n/);
+});

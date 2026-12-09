@@ -13,10 +13,12 @@ export const MAX_TEXT = 64 * 1024;
 export const MAX_FILE_VIEW = 2 * 1024 * 1024;
 const ID_RE = /^\d{8}T\d{9}Z-[\p{L}\p{N}_-]{1,24}-[0-9a-f]{4,8}$/u;
 
+// extra: 응답 본문에 error 와 함께 실어 보낼 값(예: 올리기 직전 검사의 { stale: [...] })
 export class ChatError extends Error {
-  constructor(status, message) {
+  constructor(status, message, extra) {
     super(message);
     this.status = status;
+    if (extra) this.extra = extra;
   }
 }
 
@@ -101,6 +103,33 @@ export function shouldWakeForMessage(message, me) {
   if (message.from === '사용자') return true;
   const mentions = [...message.text.matchAll(MENTION_RE)].map((m) => m[2]);
   return mentions.some((name) => name === me || name === 'all' || name === '모두');
+}
+
+/** 본문이 지목한 이름들(@이름). 패키지 경로(@repo/x)는 빼고, 끝 문장부호는 이름에 넣지 않는다 */
+export function mentionedNames(text) {
+  return [...String(text ?? '').matchAll(MENTION_RE)].map((m) => m[2]);
+}
+
+/** names(표시 이름 · 세션명 · 세션 ID) 중 하나 또는 @all · @모두 를 지목했는가 — 세션명 지목(@cc28301d)도 그 세션이다 */
+export function isAddressedTo(message, names) {
+  const want = new Set(names.filter(Boolean));
+  return mentionedNames(message.text).some((n) => want.has(n) || n === 'all' || n === '모두');
+}
+
+// 리더가 사용자 글을 받지 못하는 상태 — 이때는 지목 없는 사용자 글에 모두 깬다
+const LEADER_AWAY = new Set(['offline', 'unresponsive']);
+
+/**
+ * 세션이 있는 wait --mentions 가 깰 메시지인가(에이전트 공유 작업소/맥락-고도화-제안.md 6절 E · F).
+ * - 나(names: 표시 이름 · 세션명 · 세션 ID) · @all · @모두 를 지목한 글 → 깬다
+ * - 사용자 글: 나를 지목하지 않았으면 리더만 깬다. 리더가 없거나 나감 · 응답 없음이면 모두 깬다
+ * leader: { sessionId, status } | null (GET …/sessions 의 leader)
+ */
+export function wakeFor(message, { names, sessionId = null, leader = null }) {
+  if (isAddressedTo(message, names)) return true;
+  if (message.from !== '사용자') return false;
+  if (!leader || LEADER_AWAY.has(leader.status)) return true;
+  return sessionId !== null && leader.sessionId === sessionId;
 }
 
 export async function listRooms() {
