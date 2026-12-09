@@ -217,6 +217,8 @@ code { font-family: "D2Coding", Consolas, monospace; font-size: 0.88em; backgrou
 .row.cont { padding-top: 1px; }
 .row:hover { background: var(--bg-soft); }
 .row.hit { background: var(--hit); box-shadow: inset 3px 0 0 var(--hit-line); }
+.row.kb-sel { background: var(--bg-soft); box-shadow: inset 3px 0 0 var(--accent); }
+.row:focus-visible { outline-offset: -2px; }
 .gutter { display: flex; justify-content: center; padding-top: 2px; }
 .gutter-time { font-size: var(--fs-xs); color: var(--muted); visibility: hidden; padding-top: 3px; }
 .row:hover .gutter-time { visibility: visible; }
@@ -401,6 +403,10 @@ button.attach-btn { background: none; border: 0; }
 .modal h3 { margin: 0 0 var(--sp-2); font-size: var(--fs-lg); line-height: 1.35; word-break: keep-all; }
 .modal p { margin: 0 0 var(--sp-4); color: var(--muted); line-height: 1.55; word-break: keep-all; }
 .modal-actions { display: flex; justify-content: flex-end; gap: var(--sp-2); }
+.keys { width: 100%; border-collapse: collapse; margin: 0 0 var(--sp-3); font-size: var(--fs-sm); }
+.keys td { padding: 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+.keys td:first-child { width: 40%; white-space: nowrap; padding-right: var(--sp-3); }
+kbd { display: inline-block; min-width: 22px; padding: 1px 6px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: var(--r-sm); background: var(--bg-soft); font-family: "D2Coding", Consolas, monospace; font-size: var(--fs-xs); text-align: center; }
 .agent-dialog { width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow-y: auto; }
 .agent-dialog form { display: flex; flex-direction: column; gap: var(--sp-3); }
 .agent-dialog form > p { margin: 0; }

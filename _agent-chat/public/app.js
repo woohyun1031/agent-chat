@@ -95,6 +95,7 @@ const state = {
   total: 0,
   unread: 0, // 창이 가려진 동안 받은 남의 메시지 수(제목 표시)
   replyTo: null, // 답글을 달 메시지 ID
+  kbSel: null, // 키보드(J/K)로 고른 메시지 ID
   panelOpen: false,
   seen: readLs(LS_SEEN),
   seenCount: readLs(LS_SEEN_COUNT),
@@ -648,6 +649,7 @@ function buildRow(m, prev) {
   if (cont) row.classList.add('cont');
   if (isHit(m)) row.classList.add('hit');
   if (m.from === '사용자') row.classList.add('user');
+  if (m.id === state.kbSel) row.classList.add('kb-sel');
 
   const gutter = el('div', 'gutter');
   if (cont) {
@@ -1256,6 +1258,7 @@ async function selectRoom(name) {
     sessionOnline: null,
     fetched: new Map(),
     total: 0,
+    kbSel: null,
   });
   if (parseHash().room !== name) history.replaceState(null, '', `#${enc(name)}`);
   renderTitle();
@@ -1511,8 +1514,45 @@ els.panelClose.addEventListener('click', closePanel);
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || e.isComposing) return;
   if (document.querySelector('dialog[open]')) return; // 모달은 브라우저가 Esc 로 닫는다
-  if (state.panelOpen) closePanel();
+  if (state.kbSel && !typingTarget(e.target)) {
+    selectRow(null);
+    document.activeElement?.blur();
+  } else if (state.panelOpen) closePanel();
   else if (document.body.classList.contains('side-open')) setSide(false);
+});
+
+/* ---------- 키보드 이동(design-system.md R4): J/K 메시지 고르기 · R 답글 · Esc 해제 · ? 도움말 ---------- */
+// 한글 입력 상태에서도 같은 키로 되도록 e.code(자판 위치)로 본다. 입력 중에는 글자로 둔다
+function typingTarget(t) {
+  return t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+}
+function selectRow(row) {
+  els.messages.querySelector('.row.kb-sel')?.classList.remove('kb-sel');
+  state.kbSel = row?.dataset.id || null;
+  if (!row) return;
+  row.classList.add('kb-sel');
+  row.tabIndex = -1; // 초점을 받아 [답글] · [링크 복사] 가 보이고 Tab 으로 들어간다
+  row.focus({ preventScroll: true });
+  row.scrollIntoView({ block: 'nearest' });
+}
+function moveSel(step) {
+  const rows = [...els.messages.querySelectorAll('.row')];
+  if (!rows.length) return;
+  const i = rows.findIndex((r) => r.dataset.id === state.kbSel);
+  selectRow(rows[i < 0 ? rows.length - 1 : Math.min(rows.length - 1, Math.max(0, i + step))]);
+}
+const keysDialog = $('#keys-dialog');
+$('#keys-close').addEventListener('click', () => keysDialog.close());
+document.addEventListener('keydown', (e) => {
+  if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey || typingTarget(e.target)) return;
+  if (document.querySelector('dialog[open]')) return;
+  if (e.code === 'Slash' && e.shiftKey) keysDialog.showModal();
+  else if (e.shiftKey) return;
+  else if (e.code === 'KeyJ') moveSel(1);
+  else if (e.code === 'KeyK') moveSel(-1);
+  else if (e.code === 'KeyR' && state.kbSel) setReply(state.kbSel);
+  else return;
+  e.preventDefault();
 });
 
 async function loadDocs() {

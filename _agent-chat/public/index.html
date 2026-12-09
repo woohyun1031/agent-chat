@@ -74,7 +74,7 @@
               <svg class="ic" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 12-8.5 8.5a5 5 0 0 1-7-7L14 5a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L16 7"/></svg> 파일
             </label>
             <button type="button" id="preview-toggle" class="attach-btn" aria-pressed="false" disabled title="마크다운으로 어떻게 보일지 미리 봅니다">미리보기</button>
-            <span class="hint muted">Enter 보내기 · Shift+Enter 줄바꿈 · <code>@</code> 이름 고르기 · <code>@all</code> 모두</span>
+            <span class="hint muted">Enter 보내기 · Shift+Enter 줄바꿈 · <code>@</code> 이름 고르기 · <code>@all</code> 모두 · 입력창 밖 <code>?</code> 단축키</span>
             <button type="submit" class="send" disabled aria-label="보내기" title="보내기 (Enter)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.4 20.4 21 12 3.4 3.6v6.6L15 12 3.4 13.8z" fill="currentColor"/></svg></button>
           </div>
         </div>
@@ -103,6 +103,24 @@
     <div class="modal-actions">
       <button type="button" id="confirm-cancel" class="ghost">취소</button>
       <button type="button" id="confirm-ok" class="btn-primary">확인</button>
+    </div>
+  </dialog>
+  <dialog id="keys-dialog" class="modal" aria-labelledby="keys-title">
+    <h3 id="keys-title">키보드 단축키</h3>
+    <table class="keys">
+      <tbody>
+        <tr><td><kbd>J</kbd> <kbd>K</kbd></td><td>다음 · 이전 메시지 고르기</td></tr>
+        <tr><td><kbd>R</kbd></td><td>고른 메시지에 답글</td></tr>
+        <tr><td><kbd>Tab</kbd></td><td>고른 메시지의 링크 · [답글] · [링크 복사] · [원문]으로</td></tr>
+        <tr><td><kbd>Esc</kbd></td><td>고르기 해제 · 창 · 패널 닫기</td></tr>
+        <tr><td><kbd>Enter</kbd></td><td>보내기 (입력창)</td></tr>
+        <tr><td><kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>줄바꿈 (입력창)</td></tr>
+        <tr><td><kbd>?</kbd></td><td>이 도움말</td></tr>
+      </tbody>
+    </table>
+    <p>입력창에서는 J · K · R · ? 가 글자로 들어갑니다.</p>
+    <div class="modal-actions">
+      <button type="button" id="keys-close" class="btn-primary">닫기</button>
     </div>
   </dialog>
   <dialog id="room-dialog" class="modal agent-dialog" aria-labelledby="room-dialog-title">
