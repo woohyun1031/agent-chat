@@ -127,6 +127,9 @@ code { font-family: "D2Coding", Consolas, monospace; font-size: 0.88em; backgrou
 .people .blocked .presence-dot { background: var(--accent); }
 .people .working .person-sub { color: var(--working); }
 .people .blocked .person-sub { color: var(--accent); }
+/* 응답 없음: 회색 테두리만 있는 빈 점 — 깨워야 하는 세션 */
+.people .unresponsive .presence-dot { background: var(--side); box-shadow: inset 0 0 0 2px #8b949e; }
+.people .unresponsive .person-sub { color: var(--muted); }
 .person { display: flex; flex-direction: column; min-width: 0; }
 .person-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--side-strong); }
 .person-sub { font-size: 11px; }
@@ -243,6 +246,8 @@ code { font-family: "D2Coding", Consolas, monospace; font-size: 0.88em; backgrou
 .pop-sub { font-size: 11px; color: #2da44e; }
 .pop-sub.working { color: #e36209; }
 .pop-sub.blocked { color: var(--accent); }
+.pop-sub.unresponsive { color: var(--muted); }
+.pop-alias .pop-name::before { content: "@"; color: var(--muted); }
 .box { border: 1px solid var(--line); border-radius: 16px; background: var(--bg); box-shadow: var(--shadow); }
 .box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), var(--shadow); }
 .box textarea { display: block; width: 100%; border: 0; background: none; resize: none; padding: 12px 14px 4px; line-height: 1.5; min-height: 44px; max-height: 40vh; }

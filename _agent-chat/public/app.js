@@ -166,8 +166,9 @@ function ago(iso) {
 
 // 세션 상태(에이전트 '작업 중' 표시). 서버가 status 를 주면 그대로 쓰고, 옛 서버(online 만)는 online → 대기 중으로 본다
 //   waiting 대기 중(wait 가 도는 중) · working 작업 중(wait 가 끝난 뒤 · status --working 선언) · blocked 확인 대기 · offline 나감
-const STATUS_LABEL = { waiting: '대기 중', working: '작업 중', blocked: '확인 대기', offline: '나감' };
-const STATUS_ORDER = { blocked: 0, working: 1, waiting: 2, offline: 3 }; // 목록 순서: 손이 가야 하는 쪽부터
+//   unresponsive 응답 없음(선언 없이 wait 도 안 걸고 2분 넘게 신호 없음 — 깨워야 하는 세션)
+const STATUS_LABEL = { waiting: '대기 중', working: '작업 중', blocked: '확인 대기', unresponsive: '응답 없음', offline: '나감' };
+const STATUS_ORDER = { blocked: 0, unresponsive: 1, working: 2, waiting: 3, offline: 4 }; // 목록 순서: 손이 가야 하는 쪽부터
 function statusOf(s) {
   return s.status && STATUS_LABEL[s.status] ? s.status : s.online ? 'waiting' : 'offline';
 }
@@ -186,6 +187,7 @@ function dur(iso) {
 function statusText(s) {
   const st = statusOf(s);
   if (st === 'offline') return `${ago(s.lastSeenAt)} 확인`;
+  if (st === 'unresponsive') return `응답 없음 · ${dur(s.activityAt || s.lastSeenAt)}`;
   const parts = [STATUS_LABEL[st]];
   if (st !== 'waiting') {
     if (s.note) parts.push(s.note);
@@ -554,8 +556,10 @@ function renderMeta() {
     parts.push(`접속 ${sts.filter((x) => x !== 'offline').length}`);
     const working = sts.filter((x) => x === 'working').length;
     const blocked = sts.filter((x) => x === 'blocked').length;
+    const silent = sts.filter((x) => x === 'unresponsive').length;
     if (working) parts.push(`작업 중 ${working}`);
     if (blocked) parts.push(`확인 대기 ${blocked}`);
+    if (silent) parts.push(`응답 없음 ${silent}`);
   }
   els.meta.textContent = parts.join(' · ');
 }
@@ -1280,7 +1284,14 @@ function mentionCandidates() {
   for (const p of state.participants) if (!names.has(p)) names.set(p, 'offline');
   names.delete(me());
   const list = [...names].sort((a, b) => Number(a[1] === 'offline') - Number(b[1] === 'offline'));
+  // 세션명 별칭(@cc28301d): 모델이 바뀌어 이름이 달라져도 같은 세션을 지목한다. [세션명, 상태, 지금 이름]
   list.push(['all', null]);
+  const seen = new Set(names.keys());
+  for (const s of peopleList()) {
+    if (!s.sessionName || seen.has(s.sessionName) || s.from === me()) continue;
+    seen.add(s.sessionName);
+    list.push([s.sessionName, statusOf(s), s.from]);
+  }
   return list;
 }
 
@@ -1292,7 +1303,7 @@ function updatePop() {
   if (!m) return closePop();
   const q = m[2].toLowerCase();
   const items = mentionCandidates()
-    .filter(([n]) => n.toLowerCase().includes(q))
+    .filter(([n, , alias]) => (!alias || q) && n.toLowerCase().includes(q)) // 세션명 별칭은 글자를 쳤을 때만
     .sort((a, b) => Number(b[0].toLowerCase().startsWith(q)) - Number(a[0].toLowerCase().startsWith(q)))
     .slice(0, 8);
   if (!items.length) return closePop();
@@ -1305,12 +1316,14 @@ function updatePop() {
 function renderPop() {
   els.pop.hidden = false;
   els.pop.replaceChildren(
-    ...pop.items.map(([name, st], i) => {
+    ...pop.items.map(([name, st, alias], i) => {
       const li = el('li');
       li.setAttribute('role', 'option');
       li.setAttribute('aria-selected', String(i === pop.index));
-      li.append(avatar(name, 'xs'), el('span', 'pop-name', name));
-      li.append(el('span', `pop-sub ${st || ''}`, st === null ? '모두' : st === 'offline' ? '' : STATUS_LABEL[st]));
+      if (alias) li.classList.add('pop-alias');
+      li.append(avatar(alias || name, 'xs'), el('span', 'pop-name', name));
+      const sub = st === null ? '모두' : st === 'offline' ? '' : STATUS_LABEL[st];
+      li.append(el('span', `pop-sub ${st || ''}`, alias ? `세션명 · ${alias}${sub ? ` · ${sub}` : ''}` : sub));
       li.addEventListener('mousedown', (e) => {
         e.preventDefault(); // 입력창 초점을 지킨다
         choosePop(i);
