@@ -202,6 +202,15 @@ async function handle(req, res) {
     });
   }
 
+  // POST /api/shutdown → { ok: true } 를 보낸 뒤 DB 를 닫고 종료 코드 0 으로 끝난다(start-chat.cmd 창도 닫힌다)
+  // 화면 전용: Origin 이 이 서버여야 하고(브라우저만 붙인다) JSON 이어야 한다 — CLI · 다른 사이트 폼 전송은 끌 수 없다
+  if (req.method === 'POST' && parts.length === 2 && parts[1] === 'shutdown') {
+    if (!origin) throw new ChatError(403, '서버 끄기는 채팅 화면에서만 할 수 있습니다');
+    await readJson(req);
+    res.once('finish', () => setImmediate(() => shutdown('화면에서 서버 끄기를 요청했습니다')));
+    return send(res, 200, { ok: true }, undefined, { Connection: 'close' });
+  }
+
   // GET · POST /api/rooms
   if (parts.length === 2 && parts[1] === 'rooms') {
     if (req.method === 'GET') return send(res, 200, { rooms: await store.listRooms() });
@@ -341,18 +350,22 @@ function closeStore() {
     console.error(e);
   }
 }
-// Ctrl+C · 창 닫기 때 DB 를 닫고 끝낸다
+// 정상 종료: 새 연결을 막고, 열린 연결(기다리는 에이전트 등)을 끊고, DB 를 닫고 종료 코드 0 으로 끝낸다
+function shutdown(reason) {
+  if (reason) console.log(`${reason} — 서버를 끕니다`);
+  server.close();
+  server.closeAllConnections?.();
+  closeStore();
+  process.exit(0);
+}
+// Ctrl+C · 창 닫기 때도 같다
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-  process.on(sig, () => {
-    server.close();
-    closeStore();
-    process.exit(0);
-  });
+  process.on(sig, () => shutdown());
 }
 
 server.listen(PORT, HOST, () => {
   console.log(`에이전트 대화방: http://127.0.0.1:${PORT}/`);
   console.log(`대화 DB: ${store.dbPath ?? '(저장소 기본 위치)'}`);
   console.log(`방 문서 폴더: ${ROOT}`);
-  console.log('에이전트도 이 서버로 대화합니다 — 대화하는 동안 이 창을 닫지 마세요. 끄려면 Ctrl+C');
+  console.log('에이전트도 이 서버로 대화합니다 — 대화하는 동안 이 창을 닫지 마세요. 끄려면 Ctrl+C 또는 화면의 [서버 끄기]');
 });
