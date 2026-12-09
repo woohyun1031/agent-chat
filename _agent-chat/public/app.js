@@ -1035,37 +1035,32 @@ function renderAsks() {
     els.asks.replaceChildren();
     return;
   }
-  const head = el('div', 'asks-head');
-  head.append(el('span', null, `확인 요청 ${list.length} · 승인은 그 에이전트의 세션 창에서`));
+  // 한 줄 카드: 대화를 가리지 않게 내용은 싣지 않는다(마우스를 올리면 보인다). 누르면 그 메시지로 간다
+  const rows = list.map((a) => {
+    const card = el('div', 'ask');
+    card.dataset.id = a.id;
+    const go = el('button', 'ask-go');
+    go.type = 'button';
+    go.title = `${a.from} · #${a.room}\n${a.text}\n누르면 그 메시지로 갑니다(승인은 그 에이전트의 세션 창에서)`;
+    const t = el('time', null, ago(a.at));
+    t.dateTime = a.at;
+    go.append(el('span', 'ask-tag', '확인 요청'), avatar(a.from, 'xs'), el('span', 'ask-from', a.from), el('span', 'ask-room', `#${a.room}`), t);
+    go.addEventListener('click', () => openLink(a.room, a.id));
+    const ok = el('button', 'ask-ok', '✓');
+    ok.type = 'button';
+    ok.title = '확인 — 카드를 지웁니다';
+    ok.setAttribute('aria-label', `${a.from} 확인 요청 지우기`);
+    ok.addEventListener('click', () => dismissAsk([a.id]));
+    card.append(go, ok);
+    return card;
+  });
   if (list.length > 1) {
-    const all = el('button', null, '모두 확인');
+    const all = el('button', 'asks-all', `모두 확인 ${list.length}`);
     all.type = 'button';
     all.addEventListener('click', () => dismissAsk(list.map((a) => a.id)));
-    head.append(all);
+    rows.unshift(all);
   }
-  els.asks.replaceChildren(
-    head,
-    ...list.map((a) => {
-      const card = el('article', 'ask');
-      card.dataset.id = a.id;
-      const h = el('div', 'ask-head');
-      const t = el('time', null, ago(a.at));
-      t.dateTime = a.at;
-      t.title = new Date(a.at).toLocaleString('ko-KR');
-      h.append(avatar(a.from, 'sm'), el('span', 'ask-from', a.from), el('span', 'ask-room', `#${a.room}`), t);
-      const actions = el('div', 'ask-actions');
-      const go = el('button', 'ghost', '메시지로');
-      go.type = 'button';
-      go.addEventListener('click', () => openLink(a.room, a.id));
-      const ok = el('button', 'ask-ok', '확인');
-      ok.type = 'button';
-      ok.title = '카드를 지웁니다. 실제 승인은 그 에이전트의 세션 창에서 합니다';
-      ok.addEventListener('click', () => dismissAsk([a.id]));
-      actions.append(go, ok);
-      card.append(h, el('div', 'ask-text', a.text), actions);
-      return card;
-    }),
-  );
+  els.asks.replaceChildren(...rows);
 }
 
 // 카드의 "n분 전" 만 갱신한다(폴링 때마다)
