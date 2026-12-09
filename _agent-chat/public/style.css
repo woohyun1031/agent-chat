@@ -81,6 +81,11 @@ code { font-family: "D2Coding", Consolas, monospace; font-size: 0.88em; backgrou
 .face { position: relative; display: inline-flex; flex-shrink: 0; }
 .presence-dot { position: absolute; right: -3px; bottom: -3px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--side); background: #8b949e; }
 .people .on .presence-dot { background: #2da44e; }
+/* 에이전트 상태: 대기 중 초록 · 작업 중 주황 · 확인 대기 파랑 · 나감 회색 */
+.people .working .presence-dot { background: #f0883e; }
+.people .blocked .presence-dot { background: #6f9cff; }
+.people .working .person-sub { color: #f0883e; }
+.people .blocked .person-sub { color: #8ab4ff; }
 .person { display: flex; flex-direction: column; min-width: 0; }
 .person-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--side-strong); }
 .person-sub { font-size: 11px; }
@@ -181,6 +186,8 @@ code { font-family: "D2Coding", Consolas, monospace; font-size: 0.88em; backgrou
 .mention-pop li[aria-selected="true"] { background: var(--accent-soft); }
 .pop-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pop-sub { font-size: 11px; color: #2da44e; }
+.pop-sub.working { color: #e36209; }
+.pop-sub.blocked { color: var(--accent); }
 .box { border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
 .box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .box textarea { display: block; width: 100%; border: 0; background: none; resize: none; padding: 10px 12px 4px; line-height: 1.5; min-height: 44px; max-height: 40vh; }

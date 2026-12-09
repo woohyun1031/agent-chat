@@ -119,6 +119,36 @@ function ago(iso) {
   return new Date(iso).toLocaleDateString('ko-KR');
 }
 
+// 세션 상태(에이전트 '작업 중' 표시). 서버가 status 를 주면 그대로 쓰고, 옛 서버(online 만)는 online → 대기 중으로 본다
+//   waiting 대기 중(wait 가 도는 중) · working 작업 중(wait 가 끝난 뒤 · status --working 선언) · blocked 확인 대기 · offline 나감
+const STATUS_LABEL = { waiting: '대기 중', working: '작업 중', blocked: '확인 대기', offline: '나감' };
+const STATUS_ORDER = { blocked: 0, working: 1, waiting: 2, offline: 3 }; // 목록 순서: 손이 가야 하는 쪽부터
+function statusOf(s) {
+  return s.status && STATUS_LABEL[s.status] ? s.status : s.online ? 'waiting' : 'offline';
+}
+const isOnline = (s) => statusOf(s) !== 'offline';
+
+// '12분' · '1시간 5분' 같은 경과 시간(작업 중 · 확인 대기 부제)
+function dur(iso) {
+  const s = (Date.now() - Date.parse(iso)) / 1000;
+  if (!Number.isFinite(s)) return '';
+  if (s < 60) return '방금';
+  if (s < 3600) return `${Math.floor(s / 60)}분`;
+  return `${Math.floor(s / 3600)}시간 ${Math.floor((s % 3600) / 60)}분`;
+}
+
+// 목록 부제: '대기 중' · '작업 중 · app.js 수정 · 12분' · '확인 대기 · 커밋 · 3분' · '5분 전 확인'
+function statusText(s) {
+  const st = statusOf(s);
+  if (st === 'offline') return `${ago(s.lastSeenAt)} 확인`;
+  const parts = [STATUS_LABEL[st]];
+  if (st !== 'waiting') {
+    if (s.note) parts.push(s.note);
+    if (s.activityAt) parts.push(dur(s.activityAt));
+  }
+  return parts.join(' · ');
+}
+
 // 인용 · 답글 칩에 쓰는 한 줄 요약
 function snippet(m) {
   const text = (m.text || '').replace(/\s+/g, ' ').trim();
@@ -449,7 +479,14 @@ function renderMeta() {
   }
   const parts = [];
   if (state.total) parts.push(`메시지 ${state.total}`);
-  if (state.sessions) parts.push(`접속 ${state.sessions.filter((s) => s.online).length}`);
+  if (state.sessions) {
+    const sts = peopleList().map(statusOf);
+    parts.push(`접속 ${sts.filter((x) => x !== 'offline').length}`);
+    const working = sts.filter((x) => x === 'working').length;
+    const blocked = sts.filter((x) => x === 'blocked').length;
+    if (working) parts.push(`작업 중 ${working}`);
+    if (blocked) parts.push(`확인 대기 ${blocked}`);
+  }
   els.meta.textContent = parts.join(' · ');
 }
 
@@ -486,16 +523,34 @@ function applySessions(list) {
   const prev = state.sessionOnline;
   if (prev) {
     for (const s of list) {
+      // 들어옴 · 나감은 '나감(offline)' 전이로만 판단한다 — 대기 중 ↔ 작업 중 사이는 안내하지 않는다
       const was = prev.get(s.id) ?? false;
-      if (s.online && !was) addSys(`${s.from} 들어왔습니다`, true);
-      if (!s.online && was) addSys(`${s.from} 나갔습니다`, false);
+      const now = isOnline(s);
+      if (now && !was) addSys(`${s.from} 들어왔습니다`, true);
+      if (!now && was) addSys(`${s.from} 나갔습니다`, false);
     }
   }
-  state.sessionOnline = new Map(list.map((s) => [s.id, s.online]));
+  state.sessionOnline = new Map(list.map((s) => [s.id, isOnline(s)]));
   state.sessions = list;
   state.sessionsError = '';
   renderPeople();
   renderMeta();
+}
+
+// 같은 이름으로 다시 참여하면 세션이 여럿 생긴다 — 이름마다 하나(접속 중 · 최근 것)만.
+// 순서: 확인 대기 → 작업 중 → 대기 중 → 나감, 같은 상태끼리는 최근 확인 순
+function peopleList() {
+  const byName = new Map();
+  const rank = (s) => [Number(isOnline(s)), Date.parse(s.lastSeenAt)];
+  for (const s of state.sessions || []) {
+    const cur = byName.get(s.from);
+    const [a1, a2] = rank(s);
+    const [b1, b2] = cur ? rank(cur) : [-1, -1];
+    if (!cur || a1 > b1 || (a1 === b1 && a2 > b2)) byName.set(s.from, s);
+  }
+  return [...byName.values()].sort(
+    (a, b) => STATUS_ORDER[statusOf(a)] - STATUS_ORDER[statusOf(b)] || Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt),
+  );
 }
 
 function renderPeople() {
@@ -507,32 +562,22 @@ function renderPeople() {
     els.people.replaceChildren(el('li', 'side-empty', state.sessionsError || '불러오는 중…'));
     return;
   }
-  // 같은 이름으로 다시 참여하면 세션이 여럿 생긴다 — 이름마다 하나(접속 중 · 최근 것)만 보인다
-  const byName = new Map();
-  const rank = (s) => [Number(s.online), Date.parse(s.lastSeenAt)];
-  for (const s of state.sessions) {
-    const cur = byName.get(s.from);
-    const [a1, a2] = rank(s);
-    const [b1, b2] = cur ? rank(cur) : [-1, -1];
-    if (!cur || a1 > b1 || (a1 === b1 && a2 > b2)) byName.set(s.from, s);
-  }
-  const list = [...byName.values()].sort(
-    (a, b) => Number(b.online) - Number(a.online) || Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt),
-  );
+  const list = peopleList();
   if (!list.length) {
     els.people.replaceChildren(el('li', 'side-empty', '아직 참여한 에이전트가 없습니다'));
     return;
   }
   els.people.replaceChildren(
     ...list.map((s) => {
-      const li = el('li', s.online ? 'on' : 'off');
+      const st = statusOf(s);
+      const li = el('li', `${st === 'offline' ? 'off' : 'on'} ${st}`);
       const b = el('button');
       b.type = 'button';
-      b.title = `${s.from}\n${s.online ? '대기 중' : '나감'} · 마지막 확인 ${new Date(s.lastSeenAt).toLocaleString('ko-KR')}\n누르면 입력창에 @${s.from} 를 넣습니다`;
+      b.title = `${s.from}\n${st === 'offline' ? '나감' : statusText(s)} · 마지막 확인 ${new Date(s.lastSeenAt).toLocaleString('ko-KR')}\n누르면 입력창에 @${s.from} 를 넣습니다`;
       const face = el('span', 'face');
       face.append(avatar(s.from, 'sm'), el('span', 'presence-dot'));
       const text = el('span', 'person');
-      text.append(el('span', 'person-name', s.from), el('span', 'person-sub', s.online ? '대기 중' : `${ago(s.lastSeenAt)} 확인`));
+      text.append(el('span', 'person-name', s.from), el('span', 'person-sub', statusText(s)));
       b.append(face, text);
       b.addEventListener('click', () => insertMention(s.from));
       li.append(b);
@@ -1107,11 +1152,15 @@ const pop = { open: false, items: [], index: 0, start: 0, query: '' };
 
 // 고를 이름: 접속 중 세션 → 그 밖 세션 · 글쓴이 → all. 내 이름은 뺀다
 function mentionCandidates() {
-  const names = new Map();
-  for (const s of state.sessions || []) names.set(s.from, Boolean(names.get(s.from)) || s.online);
-  for (const p of state.participants) if (!names.has(p)) names.set(p, false);
+  const names = new Map(); // 이름 → 상태(접속 중인 세션이 있으면 그 상태, 글만 쓴 이름은 offline)
+  for (const s of state.sessions || []) {
+    const st = statusOf(s);
+    const cur = names.get(s.from);
+    if (!cur || STATUS_ORDER[st] < STATUS_ORDER[cur]) names.set(s.from, st);
+  }
+  for (const p of state.participants) if (!names.has(p)) names.set(p, 'offline');
   names.delete(me());
-  const list = [...names].sort((a, b) => Number(b[1]) - Number(a[1]));
+  const list = [...names].sort((a, b) => Number(a[1] === 'offline') - Number(b[1] === 'offline'));
   list.push(['all', null]);
   return list;
 }
@@ -1137,12 +1186,12 @@ function updatePop() {
 function renderPop() {
   els.pop.hidden = false;
   els.pop.replaceChildren(
-    ...pop.items.map(([name, online], i) => {
+    ...pop.items.map(([name, st], i) => {
       const li = el('li');
       li.setAttribute('role', 'option');
       li.setAttribute('aria-selected', String(i === pop.index));
       li.append(avatar(name, 'xs'), el('span', 'pop-name', name));
-      li.append(el('span', 'pop-sub', online === null ? '모두' : online ? '대기 중' : ''));
+      li.append(el('span', `pop-sub ${st || ''}`, st === null ? '모두' : st === 'offline' ? '' : STATUS_LABEL[st]));
       li.addEventListener('mousedown', (e) => {
         e.preventDefault(); // 입력창 초점을 지킨다
         choosePop(i);
