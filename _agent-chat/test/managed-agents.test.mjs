@@ -21,7 +21,7 @@ test('managed Claude agents: auth, memory, fixed argv, persistence and stop', as
     if (args[0] === 'auth') return { stdout: JSON.stringify({ loggedIn }) };
     if (args[0] === 'agents') return { stdout: JSON.stringify(live) };
     if (args[0] === '--bg') {
-      live.push({ id: 'bg-test-123', sessionId: args[2], kind: 'background', status: 'running' });
+      live.push({ id: 'bg-test-123', sessionId: args[2], kind: 'background', state: 'running' }); // 실제 모양: 백그라운드는 state
       return { stdout: 'bg-test-123\n' };
     }
     if (args[0] === 'stop') { live.length = 0; return { stdout: '' }; }
@@ -46,7 +46,14 @@ test('managed Claude agents: auth, memory, fixed argv, persistence and stop', as
   assert.equal(start.options.env.AGENT_CHAT_ROOT, dir);
   assert.equal(start.options.env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP, undefined);
   assert.equal((await manager.list('test-room'))[0].status, 'running');
-  live.push(...Array.from({ length: 3 }, (_, i) => ({ id: `other-${i}`, kind: 'background', status: 'running' })));
+  live[0].state = 'blocked';
+  assert.equal((await manager.list('test-room'))[0].status, 'blocked', '백그라운드 state 를 그대로 보인다');
+  // 끝난 백그라운드 · interactive 세션은 4개 제한에 세지 않는다
+  live.push({ id: 'done-1', kind: 'background', state: 'completed' }, { id: 'done-2', kind: 'background', state: 'stopped' },
+    { pid: 1, kind: 'interactive', status: 'busy' });
+  live.push(...Array.from({ length: 2 }, (_, i) => ({ id: `other-${i}`, kind: 'background', state: 'running' })));
+  const third = await manager.start('test-room', { model: 'sonnet' });
+  assert.equal(third.model, 'sonnet', '활성 3개면 시작된다');
   await assert.rejects(manager.start('test-room', { model: 'sonnet' }), (e) => e.status === 409 && /4개/.test(e.message));
   live.splice(1);
   assert.deepEqual(manager.attach('test-room', agent.sessionId), { opened: true });
@@ -61,7 +68,7 @@ test('managed Claude agents: auth, memory, fixed argv, persistence and stop', as
     run, freeMemory: () => free, openConsole: (args) => opened.push(args) });
   assert.equal((await afterRestart.stop('test-room', agent.sessionId)).stoppedAt !== null, true);
   assert.deepEqual(calls.at(-1).args, ['stop', 'bg-test-123']);
-  assert.equal((await afterRestart.list('test-room'))[0].status, 'stopped');
+  assert.equal((await afterRestart.list('test-room')).find((a) => a.sessionId === agent.sessionId).status, 'stopped');
   await assert.rejects(afterRestart.stop('test-room', 'unknown'), (e) => e.status === 404);
 });
 

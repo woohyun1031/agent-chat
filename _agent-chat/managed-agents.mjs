@@ -12,6 +12,9 @@ const MODELS = { opus: 'Opus', sonnet: 'Sonnet', fable: 'Fable' };
 const MIN_FREE_BYTES = 1.5 * 1024 ** 3;
 const MAX_ACTIVE = 4;
 const ID_RE = /^[A-Za-z0-9_-]{3,100}$/;
+const INACTIVE = ['stopped', 'offline', 'completed', 'failed'];
+// `claude agents --json` 은 백그라운드 세션의 상태를 state 에, interactive 세션은 status 에 담는다
+const liveState = (a) => a.state ?? a.status ?? null;
 
 export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude = process.env.AGENT_CHAT_CLAUDE_BIN || 'claude',
   run = (args, options) => exec(claude, args, { windowsHide: true, timeout: 60_000, maxBuffer: 1024 * 1024, ...options }),
@@ -53,7 +56,7 @@ export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude
     const live = await cliAgents();
     return stored.map((row) => {
       const current = live.find((a) => a.sessionId === row.sessionId);
-      const status = row.stoppedAt ? 'stopped' : current?.status || 'offline';
+      const status = row.stoppedAt ? 'stopped' : current ? liveState(current) || 'running' : 'offline';
       return { ...row, status };
     });
   }
@@ -75,7 +78,7 @@ export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude
     if (free < MIN_FREE_BYTES) throw new ChatError(409, `가용 메모리 1.5GB 이상이 필요합니다(현재 ${(free / 1024 ** 3).toFixed(2)}GB)`);
     store.listManagedAgents(room); // also verifies that the room exists
     const allLive = await cliAgents();
-    const active = allLive.filter((a) => a.kind === 'background' && !['stopped', 'offline', 'completed', 'failed'].includes(a.status)).length;
+    const active = allLive.filter((a) => a.kind === 'background' && !INACTIVE.includes(liveState(a))).length;
     if (active + pendingStarts >= MAX_ACTIVE) {
       throw new ChatError(409, `이 PC에서 백그라운드 에이전트는 ${MAX_ACTIVE}개까지입니다`);
     }
