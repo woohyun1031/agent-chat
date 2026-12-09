@@ -26,6 +26,17 @@ export function parseDecision(text) {
 }
 const ID_RE = /^\d{8}T\d{9}Z-[\p{L}\p{N}_-]{1,24}-[0-9a-f]{4,8}$/u;
 
+// 사용자 '멈춤' · '재개' 한 마디(맥락-고도화-제안.md 5절 J). 글 전체가 이 말이어야 한다(끝 문장부호 · 공백 허용)
+const PAUSE_WORDS = new Set(['그만', '그만해', '잠깐', '잠깐만', '멈춰', 'stop']);
+const RESUME_WORDS = new Set(['재개', 'resume']);
+/** 사용자 글이 방 멈춤 · 재개 한 마디면 'pause' | 'resume', 아니면 null */
+export function parseRoomControl(text) {
+  const word = String(text ?? '').trim().replace(/[\s.!~…！。]+$/u, '').toLowerCase();
+  if (PAUSE_WORDS.has(word)) return 'pause';
+  if (RESUME_WORDS.has(word)) return 'resume';
+  return null;
+}
+
 // extra: 응답 본문에 error 와 함께 실어 보낼 값(예: 올리기 직전 검사의 { stale: [...] })
 export class ChatError extends Error {
   constructor(status, message, extra) {
@@ -136,11 +147,13 @@ const LEADER_AWAY = new Set(['offline', 'unresponsive']);
  * 세션이 있는 wait --mentions 가 깰 메시지인가(에이전트 공유 작업소/맥락-고도화-제안.md 6절 E · F).
  * - 나(names: 표시 이름 · 세션명 · 세션 ID) · @all · @모두 를 지목한 글 → 깬다
  * - 사용자 글: 나를 지목하지 않았으면 리더만 깬다. 리더가 없거나 나감 · 응답 없음이면 모두 깬다
+ * - 사용자의 '재개' 한 마디는 모두 깬다(멈춤 중 HOLD 를 받은 에이전트가 이어 가도록)
  * leader: { sessionId, status } | null (GET …/sessions 의 leader)
  */
 export function wakeFor(message, { names, sessionId = null, leader = null }) {
   if (isAddressedTo(message, names)) return true;
   if (message.from !== '사용자') return false;
+  if (parseRoomControl(message.text) === 'resume') return true;
   if (!leader || LEADER_AWAY.has(leader.status)) return true;
   return sessionId !== null && leader.sessionId === sessionId;
 }

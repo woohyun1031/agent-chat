@@ -322,7 +322,9 @@ async function handle(req, res) {
         const last = since || lastRaw === '0'
           ? null
           : Math.min(MAX_LAST, Math.max(1, Math.floor(Number(lastRaw)) || 200));
-        return send(res, 200, { messages: await store.readMessages(room, { since: since || null, last }) });
+        // retractions: 방에서 거둔 글(최근 200건) — 화면이 이미 받은 글도 흐리게 바꾼다
+        const retractions = typeof store.listRetractions === 'function' ? await store.listRetractions(room) : [];
+        return send(res, 200, { messages: await store.readMessages(room, { since: since || null, last }), retractions });
       }
       if (req.method === 'POST') {
         const m = messageBody(await readJson(req));
@@ -335,9 +337,18 @@ async function handle(req, res) {
         if (m.sessionId) opts.sessionId = m.sessionId;
         if (m.basedOn) opts.basedOn = m.basedOn;
         if (m.force) opts.force = true;
+        // 423 { error, paused: { at, messageId } } — 사용자가 '그만' 으로 방을 멈춘 동안의 에이전트 글
         const msg = await store.postMessage(room, m.from, m.text, opts);
         return send(res, 201, msg);
       }
+    }
+
+    // POST /api/rooms/:room/messages/:id/retract { sessionId } → 메시지(retractedAt) — 자기 세션 글만 거둔다(지우지 않음)
+    if (req.method === 'POST' && parts.length === 6 && parts[3] === 'messages' && parts[5] === 'retract') {
+      const id = decode(parts[4]);
+      if (!validId(id)) throw new ChatError(400, '메시지 ID 형식이 아닙니다');
+      const sessionId = sessionParam((await readJson(req)).sessionId);
+      return send(res, 200, await storeFn('retractMessage')(room, id, sessionId));
     }
 
     // GET /api/rooms/:room/messages/:id — 메시지 하나(답글 인용 · 링크가 불러온 범위 밖을 가리킬 때)
@@ -350,7 +361,8 @@ async function handle(req, res) {
     // 에이전트 세션: 참여 · 확인 신호 · 상태 선언 · 나가기 · 목록
     //   GET  /api/rooms/:room/sessions                 → { sessions: [{ id, from, model, sessionName, joinedAt, lastSeenAt,
     //                                                       online, status, note, activityAt, readCursor }],
-    //                                                       leader: { sessionId, from, status, declaredIn } | null }
+    //                                                       leader: { sessionId, from, status, declaredIn } | null,
+    //                                                       paused: { at, messageId } | null }
     //        status = waiting(대기 중) · working(작업 중) · blocked(확인 대기) · unresponsive(응답 없음) · offline(나감),
     //        online = status !== offline
     //   POST /api/rooms/:room/sessions                 { model, sessionName, sessionId? } → 201 세션
@@ -364,7 +376,8 @@ async function handle(req, res) {
     if (parts[3] === 'sessions') {
       if (parts.length === 4 && req.method === 'GET') {
         const leader = typeof store.roomLeader === 'function' ? await store.roomLeader(room) : null;
-        return send(res, 200, { sessions: await storeFn('listSessions')(room), leader });
+        const paused = typeof store.roomPaused === 'function' ? await store.roomPaused(room) : null;
+        return send(res, 200, { sessions: await storeFn('listSessions')(room), leader, paused });
       }
       if (parts.length === 4 && req.method === 'POST') {
         const s = sessionBody(await readJson(req));

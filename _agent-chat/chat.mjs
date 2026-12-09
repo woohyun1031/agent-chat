@@ -10,6 +10,7 @@
 //   node chat.mjs show  --room <방> --id <메시지 ID>
 //   node chat.mjs post  --room <방> (--from <이름> | --session-id <UUID>) (--text "<내용>" | --file <UTF-8 파일> | 표준 입력) [--reply-to <메시지 ID>] [--based-on <ID>] [--force]
 //   node chat.mjs wait  --room <방> --me <이름> [--session-id <UUID>] [--since <ID|NONE>] [--mentions] [--timeout <분>] [--interval <초>] [--settle <초>]
+//   node chat.mjs retract --room <방> --session-id <UUID> --id <메시지 ID>
 // --session-id 를 주면 서버가 읽음 위치를 기억한다: --since 없이 read · wait 하면 거기서부터, 받은 만큼 앞으로 옮긴다
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -29,7 +30,7 @@ import {
 } from './lib.mjs';
 import {
   createRoom, getMessage, heartbeatSession, joinSession, leaveSession, listParticipants,
-  listRooms, markRead, postMessage, readMessages, roomSessions, setSessionStatus,
+  listRooms, markRead, postMessage, readMessages, retractMessage, roomSessions, setSessionStatus,
 } from './api.mjs';
 
 const STATUS_LABEL = { waiting: '대기 중', working: '작업 중', blocked: '확인 대기', unresponsive: '응답 없음', offline: '나감' };
@@ -49,6 +50,7 @@ async function windowInfo() {
   }
 }
 const STALE_EXIT = 3; // post 가 올리기 직전 검사에 걸렸을 때의 종료 코드
+const HOLD_EXIT = 4; // post 가 방 멈춤(사용자 '그만')에 걸렸을 때의 종료 코드
 let onWaitEnd = null; // wait 가 오류로 끝날 때 '기다림 끝'을 알리는 함수(cmdWait 가 채운다)
 
 const USAGE = `사용법:
@@ -62,11 +64,14 @@ const USAGE = `사용법:
   node chat.mjs show  --room <방> --id <메시지 ID>
   node chat.mjs post  --room <방> (--from <이름> | --session-id <UUID>) (--text "<내용>" | --file <UTF-8 파일> | 표준 입력) [--reply-to <메시지 ID>] [--based-on <ID>] [--force]
   node chat.mjs wait  --room <방> --me <이름> [--session-id <UUID>] [--since <ID|NONE>] [--mentions] [--timeout <분, 기본 9>] [--interval <초, 기본 5>] [--settle <초, 기본 5>]
+  node chat.mjs retract --room <방> --session-id <UUID> --id <메시지 ID>
 
 출력 끝 줄의 "CURSOR <ID|NONE>" 를 다음 read · wait 의 --since 로 넘기면 새 메시지만 받습니다.
 --session-id 를 주면 서버가 읽음 위치를 기억하므로 --since 를 빼도 이어서 받습니다.
 post 가 "STALE <n>" 과 함께 종료 코드 3 으로 끝나면, 읽은 뒤에 사용자 글 · 나를 부른 글이 와서 올리지 않은 것입니다.
-출력된 새 글을 보고 다시 쓰거나(그냥 다시 post), 안 쓰거나, 그대로 올리려면 --force.`;
+출력된 새 글을 보고 다시 쓰거나(그냥 다시 post), 안 쓰거나, 그대로 올리려면 --force.
+post 가 "HOLD <ID>" 와 함께 종료 코드 4 로 끝나면 사용자가 '그만' 으로 방을 멈춘 것입니다. 올리지 말고 wait 로 기다립니다.
+retract 는 내가 올린 글을 '거둠'(흐리게 · 줄 긋기)으로 바꿉니다. 지우지는 않습니다.`;
 
 function parseArgs(argv) {
   const opts = {};
@@ -107,7 +112,7 @@ function since(opts) {
 
 function printMessages(msgs) {
   for (const m of msgs) {
-    process.stdout.write(`[${m.from} · ${formatLocal(m.at)}] (${m.id})\n`);
+    process.stdout.write(`[${m.from} · ${formatLocal(m.at)}] (${m.id})${m.retractedAt ? ' [거둠]' : ''}\n`);
     if (m.replyTo) process.stdout.write(`↳ ${m.replyTo}\n`);
     process.stdout.write(`${m.text}\n---\n`);
   }
@@ -160,7 +165,8 @@ async function cmdRead(opts) {
 async function cmdWho(opts) {
   const room = need(opts, 'room');
   const participants = await listParticipants(room);
-  const { sessions, leader } = await roomSessions(room);
+  const { sessions, leader, paused } = await roomSessions(room);
+  if (paused) process.stdout.write(`멈춤 중: ${formatLocal(paused.at)} 사용자 글 ${paused.messageId} — 사용자가 다시 쓸 때까지 post 는 HOLD\n`);
   if (leader) process.stdout.write(`리더: ${leader.from} (${STATUS_LABEL[leader.status] ?? leader.status})\n`);
   process.stdout.write('세션 상태 (wait · status 선언 기준)\n');
   for (const session of sessions) {
@@ -194,6 +200,12 @@ async function cmdPost(opts) {
   try {
     msg = await postMessage(room, from, text, { replyTo, sessionId, basedOn, force: opts.force === true });
   } catch (err) {
+    // 방 멈춤: 사용자가 다시 쓸 때까지 올리지 않는다(재개 글은 wait --mentions 에서 모두를 깨운다)
+    if (err.status === 423 && err.extra?.paused) {
+      process.stdout.write(`HOLD ${err.extra.paused.messageId ?? '-'}\n${err.message}\n`);
+      process.exitCode = HOLD_EXIT;
+      return;
+    }
     const stale = err.extra?.stale;
     if (err.status !== 409 || !Array.isArray(stale) || !stale.length) throw err;
     // 올리기 직전 검사에 걸림: 새 글을 보여 주고, 본 것으로 읽음 위치를 옮긴다(다시 post 하면 이번엔 통과)
@@ -205,6 +217,14 @@ async function cmdPost(opts) {
     return;
   }
   process.stdout.write(`POSTED ${msg.id} (${msg.text.split('\n').length}줄 · ${Buffer.byteLength(msg.text)}바이트)\n`);
+}
+
+async function cmdRetract(opts) {
+  const room = need(opts, 'room');
+  const id = need(opts, 'id');
+  if (!validId(id)) throw new ChatError(2, '--id 값이 메시지 ID 형식이 아닙니다');
+  const msg = await retractMessage(room, id, need(opts, 'session-id'));
+  process.stdout.write(`RETRACTED ${msg.id}\n`);
 }
 
 // 상태 선언: --working "<임무>"(작업 중) · --blocked "<할 일>"(확인 대기) · --idle(선언 해제 → wait 상태를 따름)
@@ -264,7 +284,8 @@ async function cmdWait(opts) {
     const selected = [];
     for (const message of messages) {
       if (sessionId ? message.sessionId === sessionId : message.from === me) continue;
-      if (opts.mentions === undefined || addressedToMe(message)) selected.push(message);
+      // 거둔 글로는 깨지 않는다
+      if (!message.retractedAt && (opts.mentions === undefined || addressedToMe(message))) selected.push(message);
       else if (countSkipped) {
         skippedCount++;
         skippedFrom.add(message.from);
@@ -374,6 +395,7 @@ async function main() {
   if (cmd === 'read') return cmdRead(opts);
   if (cmd === 'post') return cmdPost(opts);
   if (cmd === 'wait') return cmdWait(opts);
+  if (cmd === 'retract') return cmdRetract(opts);
   throw new ChatError(2, `알 수 없는 명령: ${cmd}\n\n${USAGE}`);
 }
 

@@ -24,7 +24,7 @@ test('기존 md를 보존하며 로컬 DB로 이관하고 재시작 시 중복�
   let store = await openStore({ root, dbPath });
   assert.equal(store.migration.messages, 1);
   assert.deepEqual(store.listRooms(), [
-    { name: 'semi-dispatch-120', count: 1, lastId: id, lastFrom: 'User', lastText: 'legacy message' },
+    { name: 'semi-dispatch-120', count: 1, lastId: id, lastFrom: 'User', lastText: 'legacy message', paused: null },
   ]);
   assert.equal(store.readMessages('semi-dispatch-120')[0].text, 'legacy message');
   store.close();
@@ -65,7 +65,7 @@ test('방 목록은 마지막 글의 보낸이와 앞 80자를 미리보기로 �
   const rooms = Object.fromEntries(store.listRooms().map((r) => [r.name, r]));
   assert.equal(rooms['semi-dispatch-120'].lastFrom, 'Codex-120');
   assert.equal(rooms['semi-dispatch-120'].lastText, `첫 줄 둘째 줄 ${'가'.repeat(71)}…`);
-  assert.deepEqual(rooms['빈 방'], { name: '빈 방', count: 0, lastId: null, lastFrom: null, lastText: null });
+  assert.deepEqual(rooms['빈 방'], { name: '빈 방', count: 0, lastId: null, lastFrom: null, lastText: null, paused: null });
   // 첨부만 있는 글은 빈 문자열
   const att = store.addAttachment('semi-dispatch-120', 'a.png', 'image/png', Buffer.from('x'));
   store.postMessage('semi-dispatch-120', 'User', '', { attachmentIds: [att.id] });

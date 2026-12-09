@@ -159,10 +159,10 @@ test('H 올리기 직전 검사: 읽은 뒤 온 사용자 글 · 나 지목 글�
   // 한 번도 읽지 않은 세션은 검사 기준이 없어 그대로 올라간다
   assert.match(await cli('post', '--room', ROOM, '--session-id', b, '--text', '입장'), /^POSTED /);
   await cli('read', '--room', ROOM, '--session-id', b);
-  await user('그만');
+  await user('방향 바꿔요');
   let out = await cli('post', '--room', ROOM, '--session-id', b, '--text', '다 만든 답');
   assert.equal(out.code, 3);
-  assert.match(out.stdout, /^STALE 1\n\[사용자 · [^\n]*\n그만\n---\nCURSOR \S+\n$/);
+  assert.match(out.stdout, /^STALE 1\n\[사용자 · [^\n]*\n방향 바꿔요\n---\nCURSOR \S+\n$/);
   // 새 글을 봤으니(읽음 위치가 옮겨짐) 다시 post 하면 통과
   assert.match(await cli('post', '--room', ROOM, '--session-id', b, '--text', '확인. 멈춥니다'), /^POSTED /);
   // 다른 에이전트의 일반 글 · 남 지목 글은 막지 않는다. 세션명 지목(@bbb)은 막는다
@@ -173,7 +173,7 @@ test('H 올리기 직전 검사: 읽은 뒤 온 사용자 글 · 나 지목 글�
   assert.equal(out.code, 3);
   assert.match(out.stdout, /@bbb 이것도/);
   // --force 는 그대로 올린다 · 내 글은 STALE 대상이 아니다
-  await user('잠깐');
+  await user('이것도 확인해 줘'); // '잠깐' 한 마디는 멈춤(J)이라 --force 로도 HOLD — context2.test.mjs
   assert.match(await cli('post', '--room', ROOM, '--session-id', b, '--force', '--text', '그래도 올림'), /^POSTED /);
   // --based-on 으로 기준을 직접 주면 그 뒤를 본다
   const all = await cli('read', '--room', ROOM, '--since', 'NONE');

@@ -5,7 +5,8 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  ChatError, MAX_TEXT, ROOT, USER_NAME, isAddressedTo, newId, parseDecision, parseMessage, stamp, validFrom, validId, validRoomName,
+  ChatError, MAX_TEXT, ROOT, USER_NAME, isAddressedTo, newId, parseDecision, parseMessage, parseRoomControl, stamp,
+  validFrom, validId, validRoomName,
 } from './lib.mjs';
 
 const MAX_ATTACHMENT = 20 * 1024 * 1024;
@@ -26,6 +27,9 @@ const OFFLINE = { status: 'offline', note: null, activityAt: null };
 const SESSION_COLS = `s.id,s.model,s.session_name,s.from_name,s.agent_pid,s.host_pid,s.host_name,
     sr.joined_at,sr.last_seen_at,sr.left_at,sr.waiting,sr.waiting_at,sr.activity,sr.activity_note,sr.activity_at,
     sr.read_cursor`;
+const MESSAGE_COLS = 'id,from_name,at,text,reply_to,session_id,retracted_at';
+// 화면이 since 폴링 중에도 이미 받은 글의 거둠을 반영하도록 메시지 목록에 함께 주는 최근 거둠 수
+const RETRACTIONS_MAX = 200;
 const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SESSION_PART_RE = /^[\p{L}\p{N}_-]{1,20}$/u;
 
@@ -91,6 +95,7 @@ function messageFromRow(row, attachments) {
     text: row.text,
     replyTo: row.reply_to,
     sessionId: row.session_id,
+    retractedAt: row.retracted_at ?? null,
     attachments: attachments.all(row.id).map(({ id, name, size, type }) => ({ id, name, size, type })),
   };
 }
@@ -165,6 +170,15 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     db.exec('ALTER TABLE messages ADD COLUMN session_id TEXT REFERENCES sessions(id)');
   }
   db.exec('CREATE INDEX IF NOT EXISTS messages_session_id ON messages(session_id)');
+  // 거두기(I): 지우지 않고 거둔 시각만 적는다
+  if (!db.prepare('PRAGMA table_info(messages)').all().some((column) => column.name === 'retracted_at')) {
+    db.exec('ALTER TABLE messages ADD COLUMN retracted_at TEXT');
+  }
+  // 방 멈춤(J): 사용자의 '그만' 한 마디 글 ID 와 시각. 다른 사용자 글이 오면 비운다
+  const roomCols = new Set(db.prepare('PRAGMA table_info(rooms)').all().map((c) => c.name));
+  for (const col of ['paused_at', 'paused_msg']) {
+    if (!roomCols.has(col)) db.exec(`ALTER TABLE rooms ADD COLUMN ${col} TEXT`);
+  }
   // 세션 상태 열(대기 중 · 작업 중 · 확인 대기). 이전 DB 에는 없으므로 기존 행을 지우지 않고 추가한다
   const sessionRoomCols = new Set(db.prepare('PRAGMA table_info(session_rooms)').all().map((c) => c.name));
   for (const [col, type] of [['waiting', 'INTEGER'], ['waiting_at', 'TEXT'], ['activity', 'TEXT'],
@@ -181,7 +195,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
   const roomExists = db.prepare('SELECT 1 FROM rooms WHERE name = ?');
   const insertLegacy = db.prepare('INSERT OR IGNORE INTO messages(id,room,from_name,at,text,reply_to) VALUES (?,?,?,?,?,NULL)');
   const attachmentsForMessage = db.prepare('SELECT id,name,size,type FROM attachments WHERE message_id = ? ORDER BY rowid');
-  const getMessageRow = db.prepare('SELECT id,from_name,at,text,reply_to,session_id FROM messages WHERE room = ? AND id = ?');
+  const getMessageRow = db.prepare(`SELECT ${MESSAGE_COLS} FROM messages WHERE room = ? AND id = ?`);
   const getAttachment = db.prepare('SELECT id,room,name,size,type,bytes FROM attachments WHERE id = ?');
   const migration = { rooms: 0, messages: 0, skipped: 0 };
 
@@ -221,14 +235,53 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     if (last !== null && (!Number.isSafeInteger(last) || last < 0)) throw new ChatError(400, 'last 값이 올바르지 않습니다');
     let rows;
     if (since) {
-      rows = db.prepare('SELECT id,from_name,at,text,reply_to,session_id FROM messages WHERE room = ? AND id > ? ORDER BY id').all(room, since);
+      rows = db.prepare(`SELECT ${MESSAGE_COLS} FROM messages WHERE room = ? AND id > ? ORDER BY id`).all(room, since);
       if (last) rows = rows.slice(-last);
     } else if (last) {
-      rows = db.prepare('SELECT id,from_name,at,text,reply_to,session_id FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?').all(room, last).reverse();
+      rows = db.prepare(`SELECT ${MESSAGE_COLS} FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?`).all(room, last).reverse();
     } else {
-      rows = db.prepare('SELECT id,from_name,at,text,reply_to,session_id FROM messages WHERE room = ? ORDER BY id').all(room);
+      rows = db.prepare(`SELECT ${MESSAGE_COLS} FROM messages WHERE room = ? ORDER BY id`).all(room);
     }
     return rows.map((row) => messageFromRow(row, attachmentsForMessage));
+  }
+
+  // 방에서 거둔 글(최근 RETRACTIONS_MAX 건) — 화면이 이미 받은 글을 흐리게 바꾸는 데 쓴다
+  function listRetractions(room) {
+    requireRoom(room);
+    return db.prepare(`SELECT id, retracted_at FROM messages WHERE room = ? AND retracted_at IS NOT NULL
+      ORDER BY retracted_at DESC LIMIT ?`).all(room, RETRACTIONS_MAX)
+      .map((r) => ({ id: r.id, retractedAt: r.retracted_at }));
+  }
+
+  // 올린 뒤 거두기(I): 자기 세션 글만. 지우지 않고 retracted_at 만 적는다(이미 거둔 글은 그대로).
+  // 거둔 글이 확인 요청이고 그 요청으로 확인 대기 중이면 확인 대기도 푼다
+  function retractMessage(room, id, sessionId) {
+    requireRoom(room);
+    if (!validId(id)) throw new ChatError(400, '메시지 ID가 올바르지 않습니다');
+    requireSessionId(sessionId);
+    const row = getMessageRow.get(room, id);
+    if (!row) throw new ChatError(404, '메시지가 없습니다');
+    if (row.session_id !== sessionId) throw new ChatError(403, '자기 세션이 올린 글만 거둘 수 있습니다');
+    if (!row.retracted_at) {
+      const now = new Date().toISOString();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare('UPDATE messages SET retracted_at = ? WHERE room = ? AND id = ?').run(now, room, id);
+        if (ASK_RE.test(row.text)) {
+          db.prepare(`UPDATE session_rooms SET activity = NULL, activity_note = NULL, activity_at = NULL
+            WHERE room = ? AND session_id = ? AND activity = 'blocked' AND activity_at = ?`).run(room, sessionId, row.at);
+        }
+        db.exec('COMMIT');
+      } catch (err) { db.exec('ROLLBACK'); throw err; }
+    }
+    return messageFromRow(getMessageRow.get(room, id), attachmentsForMessage);
+  }
+
+  // 방 멈춤(J) 상태: { at, messageId } | null
+  function roomPaused(room) {
+    requireRoom(room);
+    const row = db.prepare('SELECT paused_at, paused_msg FROM rooms WHERE name = ?').get(room);
+    return row?.paused_at ? { at: row.paused_at, messageId: row.paused_msg } : null;
   }
 
   function getMessage(room, id) {
@@ -244,10 +297,11 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     return db.prepare(`WITH s AS (
         SELECT r.name AS name, COUNT(m.id) AS count, MAX(m.id) AS lastId
         FROM rooms r LEFT JOIN messages m ON m.room = r.name GROUP BY r.name)
-      SELECT s.name, s.count, s.lastId, l.from_name AS lastFrom, l.text AS lastText
-      FROM s LEFT JOIN messages l ON l.id = s.lastId
-      ORDER BY s.lastId DESC, s.name`).all().map(({ name, count, lastId, lastFrom, lastText }) => ({
+      SELECT s.name, s.count, s.lastId, l.from_name AS lastFrom, l.text AS lastText, r.paused_at AS pausedAt, r.paused_msg AS pausedMsg
+      FROM s JOIN rooms r ON r.name = s.name LEFT JOIN messages l ON l.id = s.lastId
+      ORDER BY s.lastId DESC, s.name`).all().map(({ name, count, lastId, lastFrom, lastText, pausedAt, pausedMsg }) => ({
       name, count, lastId, lastFrom: lastFrom ?? null, lastText: lastId ? previewText(lastText) : null,
+      paused: pausedAt ? { at: pausedAt, messageId: pausedMsg } : null,
     }));
   }
 
@@ -352,8 +406,9 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
   // 선언 뒤에 같은 세션이 "철회" 를 썼으면 그 선언은 무효(4.1절 — 동시 선언 때 늦은 쪽이 철회). 없으면 null
   function roomLeader(room) {
     requireRoom(room);
+    // 거둔 글의 선언 · 철회는 없던 것으로 본다
     const rows = db.prepare(`SELECT id, from_name, session_id, text FROM messages
-      WHERE room = ? AND (text LIKE '%리더%' OR text LIKE '%철회%') ORDER BY id DESC LIMIT 300`).all(room);
+      WHERE room = ? AND retracted_at IS NULL AND (text LIKE '%리더%' OR text LIKE '%철회%') ORDER BY id DESC LIMIT 300`).all(room);
     const withdrawn = new Set();
     const sessionsInRoom = db.prepare(`SELECT ${SESSION_COLS} FROM sessions s
       JOIN session_rooms sr ON sr.session_id = s.id WHERE sr.room = ?`).all(room);
@@ -473,7 +528,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     const base = basedOn ?? session.read_cursor ?? null;
     if (!base) return [];
     const names = [session.from_name, session.session_name];
-    return db.prepare('SELECT id,from_name,at,text,reply_to,session_id FROM messages WHERE room = ? AND id > ? ORDER BY id')
+    return db.prepare(`SELECT ${MESSAGE_COLS} FROM messages WHERE room = ? AND id > ? AND retracted_at IS NULL ORDER BY id`)
       .all(room, base)
       .filter((r) => r.session_id !== session.id && (r.from_name === '사용자' || isAddressedTo({ text: r.text }, names)))
       .map((r) => messageFromRow(r, attachmentsForMessage));
@@ -483,11 +538,22 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     requireRoom(room);
     let sender = from;
     if (basedOn !== null && !validId(basedOn)) throw new ChatError(400, 'basedOn 값이 메시지 ID 형식이 아닙니다');
+    let session = null;
     if (sessionId !== null) {
       requireSessionId(sessionId);
-      const session = sessionRow.get(room, sessionId);
+      session = sessionRow.get(room, sessionId);
       if (!session || session.left_at !== null) throw new ChatError(404, '활성 세션이 없습니다');
       sender = session.from_name;
+    }
+    // 방 멈춤(J): 사용자가 '그만' 한 뒤 다시 쓰기 전까지 에이전트 글은 받지 않는다(force 로도 못 넘는다)
+    const userPost = sessionId === null && String(sender).trim() === USER_NAME;
+    if (!userPost) {
+      const paused = roomPaused(room);
+      if (paused) {
+        throw new ChatError(423, '사용자가 대화방을 멈췄습니다. 사용자가 다시 쓸 때까지 올리지 말고 기다리세요', { paused });
+      }
+    }
+    if (session) {
       if (!force) {
         const stale = staleFor(room, session, basedOn);
         if (stale.length) {
@@ -528,7 +594,11 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
             activity = CASE WHEN activity = 'blocked' THEN NULL ELSE activity END
             WHERE room = ? AND session_id = ?`).run(at, room, sessionId);
         }
-      } else if (sender.trim() === USER_NAME) {
+      } else if (userPost) {
+        // '그만' 한 마디면 방을 멈추고, 그 밖의 사용자 글이면 멈춤을 푼다
+        const paused = parseRoomControl(body) === 'pause';
+        db.prepare('UPDATE rooms SET paused_at = ?, paused_msg = ? WHERE name = ?')
+          .run(paused ? at : null, paused ? id : null, room);
         // 사용자 결정("✅ 적용: <ID>" · "❌ 취소: <ID>" — 화면 [적용] · [취소]): 그 확인 요청을 낸 세션의 확인 대기를 푼다.
         // 사용자 이름 글은 화면에서만 들어오므로(server.mjs 간이 이름 잠금) 에이전트가 스스로 풀 수 없다.
         // 그 뒤에 낸 새 확인 요청(activity_at 이 더 늦음)은 그대로 둔다
@@ -606,6 +676,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
 
   return {
     dbPath, migration, listRooms, createRoom, deleteRoom, readMessages, getMessage, postMessage,
+    listRetractions, retractMessage, roomPaused,
     addAttachment, readAttachment, listParticipants,
     joinSession, heartbeatSession, setSessionActivity, leaveSession, listSessions, getSession, markRead, roomLeader,
     listManagedAgents, getManagedAgent, addManagedAgent, stopManagedAgent,

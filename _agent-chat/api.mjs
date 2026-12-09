@@ -49,6 +49,11 @@ export async function postMessage(room, from, text, { replyTo = null, sessionId 
   return request(`${roomRoute(room)}/messages`, { method: 'POST', body });
 }
 
+// 자기 세션 글을 거둔다(지우지 않고 retractedAt 만 적힘)
+export async function retractMessage(room, id, sessionId) {
+  return request(`${roomRoute(room)}/messages/${encodeURIComponent(id)}/retract`, { method: 'POST', body: { sessionId } });
+}
+
 export async function listParticipants(room) {
   return (await request(`${roomRoute(room)}/participants`)).participants;
 }
@@ -86,10 +91,10 @@ export async function listSessions(room) {
   return (await request(`${roomRoute(room)}/sessions`)).sessions;
 }
 
-// 세션 목록과 방의 리더({ sessionId, from, status } | null — 옛 서버면 null)
+// 세션 목록과 방의 리더({ sessionId, from, status } | null) · 멈춤({ at, messageId } | null). 옛 서버면 둘 다 null
 export async function roomSessions(room) {
-  const { sessions, leader = null } = await request(`${roomRoute(room)}/sessions`);
-  return { sessions, leader };
+  const { sessions, leader = null, paused = null } = await request(`${roomRoute(room)}/sessions`);
+  return { sessions, leader, paused };
 }
 
 // 읽음 위치를 cursor 까지 올린다(서버가 앞으로만 옮긴다)
