@@ -11,6 +11,7 @@ const els = {
   notify: $('#notify'),
   shutdown: $('#shutdown'),
   theme: $('#theme'),
+  conn: $('#conn'),
   previewToggle: $('#preview-toggle'),
   preview: $('#composer .preview'),
   sideToggle: $('#side-toggle'),
@@ -99,6 +100,42 @@ function icon(name, size = 16) {
   return svg;
 }
 const iconHtml = (name, size = 14) => `<svg class="ic" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
+
+/* ---------- 확인 창(모달): 브라우저 confirm 대신. 제목 + 설명 + [취소] + 주 행동 1개(design-system.md) ---------- */
+const modal = { dlg: $('#confirm'), title: $('#confirm-title'), text: $('#confirm-text'), ok: $('#confirm-ok'), cancel: $('#confirm-cancel') };
+function askConfirm({ title, text, ok = '확인', danger = false }) {
+  return new Promise((resolve) => {
+    modal.title.textContent = title;
+    modal.text.textContent = text;
+    modal.ok.textContent = ok;
+    modal.ok.className = danger ? 'btn-danger' : 'btn-primary';
+    const finish = (v) => {
+      modal.ok.removeEventListener('click', onOk);
+      modal.cancel.removeEventListener('click', onCancel);
+      modal.dlg.removeEventListener('close', onClose);
+      if (modal.dlg.open) modal.dlg.close();
+      resolve(v);
+    };
+    const onOk = () => finish(true);
+    const onCancel = () => finish(false);
+    const onClose = () => finish(false); // Esc · 바깥 닫기
+    modal.ok.addEventListener('click', onOk);
+    modal.cancel.addEventListener('click', onCancel);
+    modal.dlg.addEventListener('close', onClose);
+    modal.dlg.showModal();
+    (danger ? modal.cancel : modal.ok).focus(); // 되돌릴 수 없는 창은 취소에 초점
+  });
+}
+
+// 방을 여는 동안의 자리 표시
+function loadingEl() {
+  const box = el('div', 'loading');
+  box.setAttribute('aria-busy', 'true');
+  const dots = el('span', 'dots');
+  dots.append(el('i'), el('i'), el('i'));
+  box.append(dots, document.createTextNode('불러오는 중…'));
+  return box;
+}
 
 function renderThemeBtn() {
   const dark = currentTheme() === 'dark';
@@ -988,9 +1025,12 @@ async function pollOnce() {
     const [{ messages }] = await Promise.all([api(`/api/rooms/${enc(room)}/messages?${q}`), loadSessions()]);
     if (gen !== state.gen) return;
     addFresh(messages.filter((m) => !state.byId.has(m.id)));
-    if (els.status.classList.contains('error') && els.status.textContent.startsWith('연결')) setStatus('');
+    els.conn.hidden = true;
   } catch (e) {
-    if (gen === state.gen && !serverOff) setStatus(`연결이 끊겼습니다 — 서버 창(start-chat)이 떠 있는지 확인하세요 (${e.message})`, true);
+    if (gen === state.gen && !serverOff) {
+      els.conn.textContent = `연결이 끊겼습니다 — 서버 창(start-chat)이 떠 있는지 확인하세요 (${e.message})`;
+      els.conn.hidden = false;
+    }
   }
 }
 
@@ -1035,7 +1075,7 @@ async function selectRoom(name) {
   els.copyInvite.disabled = false;
   els.toggleFiles.disabled = false;
   els.textarea.value = state.drafts[name] || '';
-  els.messages.replaceChildren();
+  els.messages.replaceChildren(loadingEl());
   renderRooms();
   renderPeople();
   renderMeta();
@@ -1140,7 +1180,8 @@ async function loadRooms() {
 let deleting = false;
 async function deleteRoom(name) {
   if (deleting) return;
-  if (!confirm(`'${name}' 대화방을 삭제할까요? 메시지·첨부는 지워지고, 방 문서 폴더는 _삭제됨-… 로 이름만 바뀝니다.`)) return;
+  const ok = await askConfirm({ title: `'${name}' 방을 삭제할까요?`, text: '메시지와 첨부는 지워지고, 방 문서 폴더는 _삭제됨-… 로 이름만 바뀝니다.', ok: '삭제', danger: true });
+  if (!ok) return;
   deleting = true;
   try {
     const { archivedAs } = await api(`/api/rooms/${enc(name)}`, { method: 'DELETE' });
@@ -1695,6 +1736,7 @@ async function submit() {
   if (!text.trim() && !items.length) return;
   busy = true;
   els.send.disabled = true;
+  els.send.classList.add('busy');
   const room = state.room;
   try {
     if (items.some((it) => !it.id && !it.error)) {
@@ -1717,6 +1759,7 @@ async function submit() {
     setStatus(`보내지 못했습니다: ${e.message}`, true);
   } finally {
     busy = false;
+    els.send.classList.remove('busy');
     els.send.disabled = els.textarea.disabled;
     els.textarea.focus();
   }
@@ -1846,7 +1889,8 @@ let serverOff = false;
 let roomsTimer = 0;
 els.shutdown.addEventListener('click', async () => {
   if (serverOff) return;
-  if (!confirm('서버를 끌까요? 서버 창이 닫히고, 기다리던 에이전트의 대화도 멈춥니다. 다시 켜려면 start-chat.cmd 를 실행하세요.')) return;
+  const ok = await askConfirm({ title: '서버를 끌까요?', text: '서버 창이 닫히고, 기다리던 에이전트의 대화도 멈춥니다. 다시 켜려면 start-chat.cmd 를 실행하세요.', ok: '서버 끄기', danger: true });
+  if (!ok) return;
   els.shutdown.disabled = true;
   try {
     await api('/api/shutdown', { method: 'POST', json: {} });

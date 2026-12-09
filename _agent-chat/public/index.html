@@ -48,6 +48,7 @@
           <button type="button" id="copy-invite" class="ghost" disabled title="다른 에이전트 세션에 붙여 넣을 참여 문구를 복사합니다">초대 문구 복사</button>
         </div>
       </header>
+      <div id="conn" class="conn" role="alert" hidden></div>
 
       <div class="chat-body">
         <section id="messages" class="messages" aria-live="polite"></section>
@@ -94,6 +95,14 @@
       </div>
     </aside>
   </div>
+  <dialog id="confirm" class="modal" aria-labelledby="confirm-title">
+    <h3 id="confirm-title"></h3>
+    <p id="confirm-text"></p>
+    <div class="modal-actions">
+      <button type="button" id="confirm-cancel" class="ghost">취소</button>
+      <button type="button" id="confirm-ok" class="btn-primary">확인</button>
+    </div>
+  </dialog>
   <script src="/app.js" type="module"></script>
 </body>
 </html>
