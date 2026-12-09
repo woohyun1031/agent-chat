@@ -17,7 +17,6 @@ const els = {
   scrim: $('#scrim'),
   title: $('#room-title'),
   meta: $('#room-meta'),
-  hits: $('#hits'),
   toggleFiles: $('#toggle-files'),
   copyInvite: $('#copy-invite'),
   messages: $('#messages'),
@@ -67,8 +66,6 @@ const state = {
   byId: new Map(),
   lastMain: null, // 마지막으로 그린 메시지(묶어 보이기 · 날짜 구분선)
   breakGroup: false, // 들어옴 · 나감 안내 줄 뒤에는 묶지 않는다
-  hitIds: [], // 나를 부른 메시지 ID(남이 쓴 것만)
-  hitCursor: -1,
   participants: [], // 글을 쓴 적 있는 이름(최근 순)
   sessions: null, // 에이전트 세션(서버가 세션 기능을 갖추기 전에는 null)
   sessionsError: '',
@@ -689,7 +686,6 @@ function addSys(text, on) {
 function place(m, { fresh = false } = {}) {
   state.byId.set(m.id, m);
   appendRow(m);
-  if (isHit(m)) state.hitIds.push(m.id);
   noteAsk(state.room, m, fresh);
   if (fresh && m.from !== me()) {
     if (document.hidden) state.unread++;
@@ -702,7 +698,7 @@ function rebuild({ keepScroll = true } = {}) {
   const atBottom = nearBottom(els.messages);
   const top = els.messages.scrollTop;
   els.messages.replaceChildren();
-  Object.assign(state, { byId: new Map(), lastMain: null, breakGroup: false, hitIds: [], hitCursor: -1 });
+  Object.assign(state, { byId: new Map(), lastMain: null, breakGroup: false });
   if (!state.room) {
     showEmpty();
     return;
@@ -712,7 +708,6 @@ function rebuild({ keepScroll = true } = {}) {
   if (!state.lastMain) showEmpty();
   if (keepScroll && !atBottom) els.messages.scrollTop = top;
   else scrollBottom();
-  renderHits();
   renderMeta();
   if (state.panelOpen) renderAttachmentList();
 }
@@ -729,7 +724,6 @@ function addFresh(msgs) {
     state.participants = [m.from, ...state.participants.filter((p) => p !== m.from)];
   }
   if (hasFiles && state.panelOpen) renderAttachmentList();
-  renderHits();
   renderMeta();
   renderTitle();
   markSeen(state.room, msgs[msgs.length - 1].id);
@@ -1199,7 +1193,6 @@ function clearRoom() {
   els.title.textContent = '방을 고르세요';
   els.jump.hidden = true;
   rebuild({ keepScroll: false }); // room 이 없으니 화면을 비우고 끝난다
-  renderHits();
   renderMeta();
   renderTitle();
   renderRooms();
@@ -1353,19 +1346,6 @@ function goToMessage(id) {
   void box.offsetWidth; // 같은 메시지를 다시 눌러도 깜빡이게 애니메이션을 다시 건다
   box.classList.add('flash');
 }
-
-function renderHits() {
-  const n = state.hitIds.length;
-  els.hits.hidden = n === 0;
-  els.hits.textContent = `나를 부른 메시지 ${n}`;
-}
-
-// 누를 때마다 다음 지목 메시지로. 마지막 다음은 처음으로 돈다
-els.hits.addEventListener('click', () => {
-  if (!state.hitIds.length) return;
-  state.hitCursor = (state.hitCursor + 1) % state.hitIds.length;
-  goToMessage(state.hitIds[state.hitCursor]);
-});
 
 
 /* ---------- 오른쪽 아래: 확인 요청 ---------- */
