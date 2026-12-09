@@ -23,7 +23,9 @@ test('기존 md를 보존하며 로컬 DB로 이관하고 재시작 시 중복�
   const { root, dbPath, id } = await fixture(t);
   let store = await openStore({ root, dbPath });
   assert.equal(store.migration.messages, 1);
-  assert.deepEqual(store.listRooms(), [{ name: 'semi-dispatch-120', count: 1, lastId: id }]);
+  assert.deepEqual(store.listRooms(), [
+    { name: 'semi-dispatch-120', count: 1, lastId: id, lastFrom: 'User', lastText: 'legacy message' },
+  ]);
   assert.equal(store.readMessages('semi-dispatch-120')[0].text, 'legacy message');
   store.close();
   store = await openStore({ root, dbPath });
@@ -52,6 +54,23 @@ test('메시지·답장·첨부를 DB에 저장하고 방 문서 폴더를 유�
   const reopened = await openStore({ root, dbPath });
   assert.equal(reopened.readMessages('semi-dispatch-120', { last: 1 })[0].id, message.id);
   reopened.close();
+});
+
+test('방 목록은 마지막 글의 보낸이와 앞 80자를 미리보기로 준다', async (t) => {
+  const { root, dbPath } = await fixture(t);
+  const store = await openStore({ root, dbPath });
+  await store.createRoom('빈 방');
+  store.postMessage('semi-dispatch-120', 'Codex-120', `첫 줄
+둘째   줄 ${'가'.repeat(100)}`);
+  const rooms = Object.fromEntries(store.listRooms().map((r) => [r.name, r]));
+  assert.equal(rooms['semi-dispatch-120'].lastFrom, 'Codex-120');
+  assert.equal(rooms['semi-dispatch-120'].lastText, `첫 줄 둘째 줄 ${'가'.repeat(71)}…`);
+  assert.deepEqual(rooms['빈 방'], { name: '빈 방', count: 0, lastId: null, lastFrom: null, lastText: null });
+  // 첨부만 있는 글은 빈 문자열
+  const att = store.addAttachment('semi-dispatch-120', 'a.png', 'image/png', Buffer.from('x'));
+  store.postMessage('semi-dispatch-120', 'User', '', { attachmentIds: [att.id] });
+  assert.equal(store.listRooms().find((r) => r.name === 'semi-dispatch-120').lastText, '');
+  store.close();
 });
 
 test('같은 화면 이름도 고유 세션으로 구분하고 입·퇴장과 만료를 표시한다', async (t) => {

@@ -82,6 +82,12 @@ function messageFromRow(row, attachments) {
   };
 }
 
+// 방 목록 미리보기: 공백을 하나로 줄이고 80자(글자 단위)까지
+function previewText(text) {
+  const chars = [...String(text ?? '').replace(/\s+/g, ' ').trim()];
+  return chars.length > 80 ? `${chars.slice(0, 80).join('')}…` : chars.join('');
+}
+
 export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) {
   root = path.resolve(root);
   if (dbPath !== ':memory:') {
@@ -205,10 +211,16 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     return messageFromRow(row, attachmentsForMessage);
   }
 
+  // 방 목록 + 마지막 글 미리보기(보낸이 · 앞 80자, 줄바꿈은 공백으로). 글이 없으면 셋 다 null
   function listRooms() {
-    return db.prepare(`SELECT r.name AS name, COUNT(m.id) AS count, MAX(m.id) AS lastId
-      FROM rooms r LEFT JOIN messages m ON m.room = r.name GROUP BY r.name
-      ORDER BY lastId DESC, name`).all().map(({ name, count, lastId }) => ({ name, count, lastId }));
+    return db.prepare(`WITH s AS (
+        SELECT r.name AS name, COUNT(m.id) AS count, MAX(m.id) AS lastId
+        FROM rooms r LEFT JOIN messages m ON m.room = r.name GROUP BY r.name)
+      SELECT s.name, s.count, s.lastId, l.from_name AS lastFrom, l.text AS lastText
+      FROM s LEFT JOIN messages l ON l.id = s.lastId
+      ORDER BY s.lastId DESC, s.name`).all().map(({ name, count, lastId, lastFrom, lastText }) => ({
+      name, count, lastId, lastFrom: lastFrom ?? null, lastText: lastId ? previewText(lastText) : null,
+    }));
   }
 
   async function createRoom(room) {
