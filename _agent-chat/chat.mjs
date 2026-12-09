@@ -455,7 +455,8 @@ async function cmdWait(opts) {
   onWaitEnd = endWaiting; // 오류로 끝날 때는 main 의 catch 가 부른다
   for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => endWaiting().finally(() => process.exit(130)));
 
-  while (Date.now() < deadline) {
+  // 마감이 지났어도 heartbeat · 읽기는 한 번 한다(부하로 첫 확인 전에 마감이 지나 아무것도 안 보고 TIMEOUT 하지 않게)
+  do {
     if (sessionId && Date.now() >= nextHeartbeat) {
       await heartbeatSession(room, sessionId, { waiting: true });
       nextHeartbeat = Date.now() + 10_000;
@@ -495,7 +496,7 @@ async function cmdWait(opts) {
       }
     }
     await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
-  }
+  } while (Date.now() < deadline);
   printSkipped();
   await saveCursor(room, sessionId, cursor);
   process.stdout.write(`TIMEOUT\nCURSOR ${cursor ?? 'NONE'}\n`);

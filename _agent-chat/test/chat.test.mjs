@@ -202,10 +202,22 @@ test('wait 는 기다리는 동안 waiting:true, 메시지를 받고 끝날 때 
   assert.match(woke, /@Opus55-b 일/);
   assert.deepEqual(sessions.get(b).waitingLog, [true, false]);
   const cursor = woke.match(/CURSOR (\S+)/)[1];
+  // 마감이 너무 짧으면 전체 실행 부하로 첫 확인 전에 마감이 지나 waiting:true 가 빠질 수 있다 — 1.2초로 둔다
   const idle = await run(url, 'wait', '--room', 'demo', '--me', 'Opus55-b', '--session-id', b,
-    '--since', cursor, '--timeout', '0.003', '--interval', '0.05', '--settle', '0');
+    '--since', cursor, '--timeout', '0.02', '--interval', '0.05', '--settle', '0');
   assert.match(idle, /TIMEOUT/);
   assert.deepEqual(sessions.get(b).waitingLog, [true, false, true]);
+});
+
+test('wait 는 마감이 이미 지났어도 heartbeat 와 읽기를 한 번 한다', async (t) => {
+  const { url, sessions } = await fixture(t);
+  const a = (await run(url, 'join', '--room', 'demo', '--model', 'Opus55', '--session', 'a')).match(/SESSION (\S+)/)[1];
+  const b = (await run(url, 'join', '--room', 'demo', '--model', 'Opus55', '--session', 'b')).match(/SESSION (\S+)/)[1];
+  await run(url, 'post', '--room', 'demo', '--session-id', a, '--text', '@Opus55-b 이미 온 일');
+  const woke = await run(url, 'wait', '--room', 'demo', '--me', 'Opus55-b', '--session-id', b,
+    '--since', 'NONE', '--mentions', '--timeout', '0', '--settle', '0');
+  assert.match(woke, /@Opus55-b 이미 온 일/);
+  assert.deepEqual(sessions.get(b).waitingLog, [true, false]);
 });
 
 test('status 는 선언을 보내고 who 에 상태와 임무를 보여 준다', async (t) => {
