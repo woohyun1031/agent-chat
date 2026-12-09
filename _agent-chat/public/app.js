@@ -51,6 +51,12 @@ const els = {
   agentError: $('#agent-error'),
   agentCancel: $('#agent-cancel'),
   agentSubmit: $('#agent-submit'),
+  roomDialog: $('#room-dialog'),
+  roomForm: $('#room-form'),
+  roomName: $('#room-name'),
+  roomError: $('#room-error'),
+  roomCancel: $('#room-cancel'),
+  roomSubmit: $('#room-submit'),
 };
 
 const LS_ME = 'agent-chat:me';
@@ -1440,15 +1446,50 @@ function clearRoom() {
   renderManagedAgents();
 }
 
-els.newRoom.addEventListener('click', async () => {
-  const name = prompt('새 방 이름 (보통 작업 소스 폴더 이름과 같게)');
-  if (!name || !name.trim()) return;
+/* ---------- 새 방 만들기(모달) ---------- */
+let roomBusy = false;
+function setRoomError(text = '') {
+  els.roomError.textContent = text;
+  els.roomError.hidden = !text;
+}
+function updateRoomSubmit() {
+  els.roomSubmit.disabled = roomBusy || !els.roomName.value.trim();
+  els.roomName.disabled = roomBusy;
+  els.roomCancel.disabled = roomBusy;
+}
+els.newRoom.addEventListener('click', () => {
+  els.roomForm.reset();
+  setRoomError();
+  updateRoomSubmit();
+  els.roomDialog.showModal();
+  els.roomName.focus();
+});
+els.roomName.addEventListener('input', () => {
+  setRoomError();
+  updateRoomSubmit();
+});
+els.roomCancel.addEventListener('click', () => els.roomDialog.close());
+els.roomDialog.addEventListener('cancel', (e) => { if (roomBusy) e.preventDefault(); });
+els.roomForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const name = els.roomName.value.trim();
+  if (!name || roomBusy) return;
+  roomBusy = true;
+  setRoomError();
+  els.roomSubmit.textContent = '만드는 중…';
+  updateRoomSubmit();
   try {
-    await api('/api/rooms', { method: 'POST', json: { name: name.trim() } });
+    await api('/api/rooms', { method: 'POST', json: { name } });
+    els.roomDialog.close();
     await loadRooms();
-    selectRoom(name.trim());
-  } catch (e) {
-    setStatus(e.message, true);
+    selectRoom(name);
+  } catch (err) {
+    setRoomError(err.message);
+  } finally {
+    roomBusy = false;
+    els.roomSubmit.textContent = '만들기';
+    updateRoomSubmit();
+    if (els.roomDialog.open) els.roomName.focus();
   }
 });
 
@@ -1469,6 +1510,7 @@ els.toggleFiles.addEventListener('click', () => (state.panelOpen ? closePanel() 
 els.panelClose.addEventListener('click', closePanel);
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || e.isComposing) return;
+  if (document.querySelector('dialog[open]')) return; // 모달은 브라우저가 Esc 로 닫는다
   if (state.panelOpen) closePanel();
   else if (document.body.classList.contains('side-open')) setSide(false);
 });

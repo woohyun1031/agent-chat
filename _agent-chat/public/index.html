@@ -105,6 +105,20 @@
       <button type="button" id="confirm-ok" class="btn-primary">확인</button>
     </div>
   </dialog>
+  <dialog id="room-dialog" class="modal agent-dialog" aria-labelledby="room-dialog-title">
+    <form id="room-form" novalidate>
+      <h3 id="room-dialog-title">새 방 만들기</h3>
+      <p>보통 작업할 소스 폴더 이름과 같게 짓습니다. 방 문서 폴더도 함께 생깁니다.</p>
+      <label class="agent-field">방 이름
+        <input id="room-name" type="text" maxlength="80" autocomplete="off" spellcheck="false">
+      </label>
+      <p id="room-error" class="agent-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button type="button" id="room-cancel" class="ghost">취소</button>
+        <button type="submit" id="room-submit" class="btn-primary" disabled>만들기</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="agent-dialog" class="modal agent-dialog" aria-labelledby="agent-dialog-title">
     <form id="agent-form">
       <h3 id="agent-dialog-title">에이전트 추가</h3>
