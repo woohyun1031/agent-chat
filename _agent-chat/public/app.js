@@ -1231,7 +1231,7 @@ function renderPeople() {
 const managedPath = (room) => `/api/rooms/${enc(room)}/managed-agents`;
 let managedRequestSeq = 0;
 function managedStatusText(value) {
-  return ({ running: '실행 중', active: '실행 중', starting: '시작 중', idle: '대기 중', waiting: '대기 중', blocked: '확인 대기', stopped: '중지됨', offline: '오프라인', completed: '완료', failed: '실패' })[value] || value || '상태 확인 중';
+  return ({ running: '실행 중', active: '실행 중', starting: '시작 중', idle: '대기 중', waiting: '대기 중', blocked: '확인 대기', stopped: '중지됨', offline: '오프라인', unverified: '확인 불가', completed: '완료', failed: '실패' })[value] || value || '상태 확인 중';
 }
 
 function renderManagedAgents() {

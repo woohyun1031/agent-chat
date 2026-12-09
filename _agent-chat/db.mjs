@@ -160,6 +160,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath(), progres
       session_id TEXT PRIMARY KEY,
       room TEXT NOT NULL REFERENCES rooms(name) ON DELETE CASCADE,
       bg_id TEXT NOT NULL,
+      bg_session_id TEXT,
       model TEXT NOT NULL,
       name TEXT NOT NULL,
       created_at TEXT NOT NULL,
@@ -167,6 +168,9 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath(), progres
     );
     CREATE INDEX IF NOT EXISTS managed_agents_room ON managed_agents(room, created_at);
   `);
+  if (!db.prepare('PRAGMA table_info(managed_agents)').all().some((column) => column.name === 'bg_session_id')) {
+    db.exec('ALTER TABLE managed_agents ADD COLUMN bg_session_id TEXT');
+  }
   // 이전 버전의 로컬 DB는 messages.session_id 열이 없다. 기존 행을 지우지 않고 추가한다.
   if (!db.prepare('PRAGMA table_info(messages)').all().some((column) => column.name === 'session_id')) {
     db.exec('ALTER TABLE messages ADD COLUMN session_id TEXT REFERENCES sessions(id)');
@@ -741,7 +745,8 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath(), progres
   }
 
   function managedView(row) {
-    return row && { sessionId: row.session_id, bgId: row.bg_id, model: row.model, name: row.name,
+    return row && { sessionId: row.session_id, bgId: row.bg_id, bgSessionId: row.bg_session_id,
+      model: row.model, name: row.name,
       createdAt: row.created_at, stoppedAt: row.stopped_at };
   }
   function listManagedAgents(room) {
@@ -752,11 +757,11 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath(), progres
     requireRoom(room);
     return managedView(db.prepare('SELECT * FROM managed_agents WHERE room = ? AND session_id = ?').get(room, sessionId));
   }
-  function addManagedAgent(room, { sessionId, bgId, model, name }) {
+  function addManagedAgent(room, { sessionId, bgId, bgSessionId, model, name }) {
     requireRoom(room);
     const now = new Date().toISOString();
-    db.prepare('INSERT INTO managed_agents(session_id,room,bg_id,model,name,created_at) VALUES (?,?,?,?,?,?)')
-      .run(sessionId, room, bgId, model, name, now);
+    db.prepare('INSERT INTO managed_agents(session_id,room,bg_id,bg_session_id,model,name,created_at) VALUES (?,?,?,?,?,?,?)')
+      .run(sessionId, room, bgId, bgSessionId ?? null, model, name, now);
     return getManagedAgent(room, sessionId);
   }
   function stopManagedAgent(room, sessionId) {

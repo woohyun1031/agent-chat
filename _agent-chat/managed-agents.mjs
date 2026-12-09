@@ -11,10 +11,15 @@ const exec = promisify(execFile);
 const MODELS = { opus: 'Opus', sonnet: 'Sonnet', fable: 'Fable' };
 const MIN_FREE_BYTES = 1.5 * 1024 ** 3;
 const MAX_ACTIVE = 4;
-const ID_RE = /^[A-Za-z0-9_-]{3,100}$/;
+const BG_ID_RE = /^[0-9a-f]{8,64}$/i;
+const BG_SESSION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const INACTIVE = ['stopped', 'offline', 'completed', 'failed'];
 // `claude agents --json` 은 백그라운드 세션의 상태를 state 에, interactive 세션은 status 에 담는다
-const liveState = (a) => a.state ?? a.status ?? null;
+const liveState = (a) => {
+  const state = a.state ?? a.status ?? null;
+  return state === 'working' ? 'running' : state === 'done' ? 'completed' : state;
+};
+const verified = (agent) => BG_ID_RE.test(agent.bgId) && BG_SESSION_RE.test(agent.bgSessionId);
 
 export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude = process.env.AGENT_CHAT_CLAUDE_BIN || 'claude',
   run = (args, options) => exec(claude, args, { windowsHide: true, timeout: 60_000, maxBuffer: 1024 * 1024, ...options }),
@@ -28,6 +33,16 @@ export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude
   } } = {}) {
   if (!store || !chatCli || !repoRoot || !roomRoot) throw new Error('managed agents 설정이 부족합니다');
   let pendingStarts = 0;
+  let launchQueue = Promise.resolve();
+
+  async function serializeLaunch(action) {
+    const previous = launchQueue;
+    let release;
+    launchQueue = new Promise((resolve) => { release = resolve; });
+    await previous;
+    try { return await action(); }
+    finally { release(); }
+  }
 
   async function auth() {
     try {
@@ -55,8 +70,10 @@ export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude
     const stored = store.listManagedAgents(room);
     const live = await cliAgents();
     return stored.map((row) => {
-      const current = live.find((a) => a.sessionId === row.sessionId);
-      const status = row.stoppedAt ? 'stopped' : current ? liveState(current) || 'running' : 'offline';
+      const current = verified(row) && live.find((a) => a.kind === 'background'
+        && (a.id === row.bgId || a.sessionId === row.bgSessionId));
+      const status = row.stoppedAt ? 'stopped' : !verified(row) ? 'unverified'
+        : current ? liveState(current) || 'running' : 'offline';
       return { ...row, status };
     });
   }
@@ -85,41 +102,50 @@ export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude
     pendingStarts++;
 
     try {
-      const sessionId = crypto.randomUUID();
-      const sessionName = sessionId.slice(0, 8);
-      const name = `${MODELS[model]}-${sessionName}`;
-      const prompt = [
-        `Read ${path.join(repoRoot, 'AGENTS.md')} and follow it.`,
-        `Join the room "${room}" with ${chatCli}. Use model ${MODELS[model]} and session ${sessionName}; your room name is ${name}.`,
-        `The room document root is ${roomRoot}. After joining, read recent messages, post your arrival and keep wait running as AGENTS.md directs.`,
-        'If a Claude Code permission prompt needs a person, post a confirmation request in the room and ask the user to open your session with [열기].',
-        firstTask ? `First task from the user: ${firstTask}` : 'Wait for the room leader to assign work.',
-      ].join('\n');
-      const env = { ...process.env, AGENT_CHAT_ROOT: roomRoot };
-      delete env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP;
-      if (options.keepUnderPressure) env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = '1';
-      let stdout;
-      try {
-        ({ stdout } = await run(['--bg', '--session-id', sessionId, '--model', model, '--autocompact', String(compact), prompt],
-          { cwd: repoRoot, env }));
-      } catch (err) {
-        const detail = `${err.message || ''}\n${err.stderr || ''}`;
-        if (/Workspace not trusted/i.test(detail)) {
-          const config = process.env.CLAUDE_CONFIG_DIR
-            ? `CLAUDE_CONFIG_DIR=${process.env.CLAUDE_CONFIG_DIR}` : '기본 Claude 설정';
-          throw new ChatError(409, `작업 폴더 신뢰 필요 (${config}). [신뢰 확인 창 열기]에서 ${repoRoot}를 직접 승인한 뒤 다시 시작하세요`);
+      return await serializeLaunch(async () => {
+        const before = await cliAgents();
+        const previousIds = new Set(before.filter((a) => a.kind === 'background').map((a) => a.id));
+        const sessionId = crypto.randomUUID();
+        const sessionName = sessionId.slice(0, 8);
+        const name = `${MODELS[model]}-${sessionName}`;
+        const prompt = [
+          `Read ${path.join(repoRoot, 'AGENTS.md')} and follow it.`,
+          `Join the room "${room}" with ${chatCli}. Use model ${MODELS[model]} and session ${sessionName}; your room name is ${name}.`,
+          `The room document root is ${roomRoot}. After joining, read recent messages, post your arrival and keep wait running as AGENTS.md directs.`,
+          'If a Claude Code permission prompt needs a person, post a confirmation request in the room and ask the user to open your session with [열기].',
+          firstTask ? `First task from the user: ${firstTask}` : 'Wait for the room leader to assign work.',
+        ].join('\n');
+        const env = { ...process.env, AGENT_CHAT_ROOT: roomRoot };
+        delete env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP;
+        if (options.keepUnderPressure) env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = '1';
+        try {
+          await run(['--bg', '--session-id', sessionId, '--model', model, '--autocompact', String(compact), prompt],
+            { cwd: repoRoot, env });
+        } catch (err) {
+          const detail = `${err.message || ''}\n${err.stderr || ''}`;
+          if (/Workspace not trusted/i.test(detail)) {
+            const config = process.env.CLAUDE_CONFIG_DIR
+              ? `CLAUDE_CONFIG_DIR=${process.env.CLAUDE_CONFIG_DIR}` : '기본 Claude 설정';
+            throw new ChatError(409, `작업 폴더 신뢰 필요 (${config}). [신뢰 확인 창 열기]에서 ${repoRoot}를 직접 승인한 뒤 다시 시작하세요`);
+          }
+          throw new ChatError(502, `Claude Code를 시작하지 못했습니다: ${err.message}`);
         }
-        throw new ChatError(502, `Claude Code를 시작하지 못했습니다: ${err.message}`);
-      }
-      // Claude prints a short background id. Prefer the structured agent list when it is available.
-      let bgId = null;
-      try {
-        const agent = (await cliAgents()).find((a) => a.sessionId === sessionId);
-        bgId = agent?.id || agent?.shortId || null;
-      } catch { /* The launch output remains a fallback. */ }
-      if (!bgId) bgId = String(stdout).trim().split(/\s+/).at(-1);
-      if (!ID_RE.test(String(bgId))) throw new ChatError(502, '시작된 Claude 에이전트의 ID를 확인하지 못했습니다');
-      return store.addManagedAgent(room, { sessionId, bgId, model, name });
+        let matches = [];
+        for (let attempt = 0; attempt < 20; attempt++) {
+          let after;
+          try { after = await cliAgents(); }
+          catch { throw new ChatError(502, '시작된 Claude 에이전트 목록을 확인하지 못했습니다'); }
+          matches = after.filter((a) => a.kind === 'background' && !previousIds.has(a.id)
+            && typeof a.cwd === 'string' && path.resolve(a.cwd).toLowerCase() === path.resolve(repoRoot).toLowerCase());
+          if (matches.length !== 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        const [started] = matches;
+        if (matches.length !== 1 || !BG_ID_RE.test(started.id) || !BG_SESSION_RE.test(started.sessionId)) {
+          throw new ChatError(502, '시작된 Claude 에이전트를 하나로 특정하지 못했습니다');
+        }
+        return store.addManagedAgent(room, { sessionId, bgId: started.id, bgSessionId: started.sessionId, model, name });
+      });
     } finally {
       pendingStarts--;
     }
@@ -129,7 +155,7 @@ export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude
     const agent = store.getManagedAgent(room, sessionId);
     if (!agent) throw new ChatError(404, '서버가 시작한 에이전트가 아닙니다');
     if (agent.stoppedAt) return agent;
-    if (!ID_RE.test(agent.bgId)) throw new ChatError(500, '저장된 Claude ID가 올바르지 않습니다');
+    if (!verified(agent)) throw new ChatError(400, 'Claude 에이전트 ID를 확인할 수 없어 중지할 수 없습니다');
     try { await run(['stop', agent.bgId]); }
     catch (err) { throw new ChatError(502, `Claude 에이전트를 중지하지 못했습니다: ${err.message}`); }
     return store.stopManagedAgent(room, sessionId);
@@ -138,7 +164,7 @@ export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude
   function attach(room, sessionId) {
     const agent = store.getManagedAgent(room, sessionId);
     if (!agent) throw new ChatError(404, '서버가 시작한 에이전트가 아닙니다');
-    if (!ID_RE.test(agent.bgId)) throw new ChatError(500, '저장된 Claude ID가 올바르지 않습니다');
+    if (!verified(agent)) throw new ChatError(400, 'Claude 에이전트 ID를 확인할 수 없어 열 수 없습니다');
     openConsole(['attach', agent.bgId]);
     return { opened: true };
   }
