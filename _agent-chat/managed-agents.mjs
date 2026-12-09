@@ -19,9 +19,9 @@ const liveState = (a) => a.state ?? a.status ?? null;
 export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude = process.env.AGENT_CHAT_CLAUDE_BIN || 'claude',
   run = (args, options) => exec(claude, args, { windowsHide: true, timeout: 60_000, maxBuffer: 1024 * 1024, ...options }),
   freeMemory = () => os.freemem(),
-  openConsole = (args) => {
+  openConsole = (args, { cwd, env } = {}) => {
     if (process.platform !== 'win32') throw new ChatError(501, '로그인·열기는 현재 Windows에서만 지원합니다');
-    const child = spawn('cmd.exe', ['/k', claude, ...args], { detached: true, stdio: 'ignore', windowsHide: false });
+    const child = spawn('cmd.exe', ['/k', claude, ...args], { cwd, env, detached: true, stdio: 'ignore', windowsHide: false });
     if (!child.pid) throw new ChatError(500, '터미널 창을 열지 못했습니다');
     child.unref();
     return true;
@@ -103,6 +103,12 @@ export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude
         ({ stdout } = await run(['--bg', '--session-id', sessionId, '--model', model, '--autocompact', String(compact), prompt],
           { cwd: repoRoot, env }));
       } catch (err) {
+        const detail = `${err.message || ''}\n${err.stderr || ''}`;
+        if (/Workspace not trusted/i.test(detail)) {
+          const config = process.env.CLAUDE_CONFIG_DIR
+            ? `CLAUDE_CONFIG_DIR=${process.env.CLAUDE_CONFIG_DIR}` : '기본 Claude 설정';
+          throw new ChatError(409, `작업 폴더 신뢰 필요 (${config}). [신뢰 확인 창 열기]에서 ${repoRoot}를 직접 승인한 뒤 다시 시작하세요`);
+        }
         throw new ChatError(502, `Claude Code를 시작하지 못했습니다: ${err.message}`);
       }
       // Claude prints a short background id. Prefer the structured agent list when it is available.
@@ -142,5 +148,12 @@ export function createManagedAgents({ store, chatCli, repoRoot, roomRoot, claude
     return { opened: true };
   }
 
-  return { auth, list, start, stop, attach, login };
+  function trust(room) {
+    store.listManagedAgents(room); // 방이 있는지 확인한다
+    // 서버와 같은 환경(CLAUDE_CONFIG_DIR 포함)을 물려받아, 사용자가 직접 신뢰 여부를 결정한다.
+    openConsole([], { cwd: repoRoot, env: { ...process.env } });
+    return { opened: true };
+  }
+
+  return { auth, list, start, stop, attach, login, trust };
 }

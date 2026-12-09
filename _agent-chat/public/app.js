@@ -51,6 +51,7 @@ const els = {
   agentLogin: $('#agent-login'),
   agentAuthRefresh: $('#agent-auth-refresh'),
   agentError: $('#agent-error'),
+  agentTrust: $('#agent-trust'),
   agentCancel: $('#agent-cancel'),
   agentSubmit: $('#agent-submit'),
   roomDialog: $('#room-dialog'),
@@ -1299,14 +1300,16 @@ async function controlManagedAgent(agent, action, button) {
 
 let agentAuthReady = false;
 let agentBusy = false;
-function setAgentError(message = '') {
+function setAgentError(message = '', { trust = false } = {}) {
   els.agentError.textContent = message;
   els.agentError.hidden = !message;
+  els.agentTrust.hidden = !trust;
 }
 function updateAgentSubmit() {
   els.agentSubmit.disabled = !agentAuthReady || agentBusy;
   els.agentCancel.disabled = agentBusy;
   els.agentLogin.disabled = agentBusy;
+  els.agentTrust.disabled = agentBusy;
   els.agentAuthRefresh.disabled = agentBusy;
 }
 async function checkAgentAuth() {
@@ -1352,6 +1355,21 @@ els.agentLogin.addEventListener('click', async () => {
     updateAgentSubmit();
   }
 });
+els.agentTrust.addEventListener('click', async () => {
+  const room = state.room;
+  if (!room || !els.agentDialog.open) return;
+  els.agentTrust.disabled = true;
+  try {
+    await api(`${managedPath(room)}/trust`, { method: 'POST', json: {} });
+    if (room === state.room && els.agentDialog.open) {
+      setAgentError('신뢰 확인 창을 열었습니다. 그 창에서 작업 폴더를 확인하고 직접 승인한 뒤 [시작]을 다시 누르세요', { trust: true });
+    }
+  } catch (err) {
+    if (room === state.room && els.agentDialog.open) setAgentError(`신뢰 확인 창을 열지 못했습니다: ${err.message}`, { trust: true });
+  } finally {
+    els.agentTrust.disabled = false;
+  }
+});
 els.agentForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!state.room || !agentAuthReady || agentBusy || !els.agentForm.reportValidity()) return;
@@ -1375,7 +1393,8 @@ els.agentForm.addEventListener('submit', async (e) => {
     setStatus(`${agent.name || 'Claude Code 에이전트'} 시작을 요청했습니다`);
     if (room === state.room) await Promise.all([loadManagedAgents(), loadSessions()]);
   } catch (err) {
-    setAgentError(`에이전트를 시작하지 못했습니다: ${err.message}`);
+    const trust = err.status === 409 && err.message.startsWith('작업 폴더 신뢰 필요');
+    setAgentError(`에이전트를 시작하지 못했습니다: ${err.message}`, { trust });
   } finally {
     agentBusy = false;
     els.agentSubmit.textContent = '시작';

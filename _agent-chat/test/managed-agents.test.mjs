@@ -96,3 +96,38 @@ test('동시에 추가해도 백그라운드 에이전트는 4개를 넘지 않�
   assert.equal(results.filter((r) => r.status === 'fulfilled').length, 4);
   assert.equal(results.filter((r) => r.status === 'rejected' && r.reason.status === 409).length, 1);
 });
+
+test('신뢰하지 않은 작업 폴더는 409로 안내하고 같은 설정의 수동 확인 창을 연다', async (t) => {
+  const previous = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = 'C:\\test-claude-work';
+  t.after(() => {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previous;
+  });
+  let launchError = 'Workspace not trusted.';
+  const opened = [];
+  const manager = createManagedAgents({
+    store: { listManagedAgents: () => [] },
+    chatCli: 'chat.mjs', repoRoot: 'C:\\repo', roomRoot: 'G:\\room',
+    freeMemory: () => 2 * 1024 ** 3,
+    openConsole: (args, options) => opened.push({ args, options }),
+    run: async (args, options) => {
+      if (args[0] === 'auth') return { stdout: '{"loggedIn":true}' };
+      if (args[0] === 'agents') return { stdout: '[]' };
+      if (args[0] === '--bg') {
+        assert.equal(options.env.CLAUDE_CONFIG_DIR, 'C:\\test-claude-work');
+        throw Object.assign(new Error('Command failed'), { stderr: launchError });
+      }
+      throw new Error('unexpected command');
+    },
+  });
+  await assert.rejects(manager.start('room', { model: 'sonnet' }),
+    (e) => e.status === 409 && /작업 폴더 신뢰 필요/.test(e.message)
+      && e.message.includes('CLAUDE_CONFIG_DIR=C:\\test-claude-work'));
+  assert.deepEqual(manager.trust('room'), { opened: true });
+  assert.deepEqual(opened[0].args, []);
+  assert.equal(opened[0].options.cwd, 'C:\\repo');
+  assert.equal(opened[0].options.env.CLAUDE_CONFIG_DIR, 'C:\\test-claude-work');
+  launchError = 'Other launch failure';
+  await assert.rejects(manager.start('room', { model: 'sonnet' }), (e) => e.status === 502);
+});

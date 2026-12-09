@@ -304,6 +304,11 @@ async function handle(req, res) {
         if (!origin) throw new ChatError(403, '에이전트 추가는 채팅 화면에서만 할 수 있습니다');
         return send(res, 201, await managedAgents.start(room, await readJson(req)));
       }
+      if (parts.length === 5 && parts[4] === 'trust' && req.method === 'POST') {
+        if (!origin) throw new ChatError(403, '신뢰 확인 창은 채팅 화면에서만 열 수 있습니다');
+        await readJson(req);
+        return send(res, 200, managedAgents.trust(room));
+      }
       if (parts.length === 6 && req.method === 'POST' && ['attach', 'stop'].includes(parts[5])) {
         if (!origin) throw new ChatError(403, '에이전트 제어는 채팅 화면에서만 할 수 있습니다');
         await readJson(req);
