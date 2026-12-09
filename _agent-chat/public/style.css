@@ -431,3 +431,9 @@ kbd { display: inline-block; min-width: 22px; padding: 1px 6px; border: 1px soli
 .send.busy::after { content: ""; width: 14px; height: 14px; border: 2px solid var(--on-accent); border-right-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .conn { background: var(--hit); color: var(--text); border-bottom: 1px solid var(--hit-line); padding: var(--sp-1) var(--sp-4); font-size: var(--fs-sm); }
+.pause-band { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); background: var(--accent-soft); color: var(--accent-strong); border-bottom: 1px solid var(--line); padding: var(--sp-2) var(--sp-4); font-size: var(--fs-sm); font-weight: 600; }
+.pause-band[hidden] { display: none; }
+.pause-band .pause-text { flex: 1; min-width: 180px; }
+.row.retracted .retracted-note { display: inline-block; margin: 2px 0; padding: 0 var(--sp-2); border: 1px solid var(--line); border-radius: var(--r-full); color: var(--muted); font-size: var(--fs-xs); font-weight: 600; line-height: 18px; }
+.row.retracted .text, .row.retracted .text * { color: var(--muted); text-decoration: line-through; }
+.row.retracted .atts { opacity: 0.6; }

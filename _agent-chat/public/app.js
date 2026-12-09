@@ -57,6 +57,10 @@ const els = {
   roomError: $('#room-error'),
   roomCancel: $('#room-cancel'),
   roomSubmit: $('#room-submit'),
+  pauseBand: $('#pause-band'),
+  pauseText: $('#pause-band .pause-text'),
+  pauseLink: $('#pause-band .pause-link'),
+  pauseResume: $('#pause-band .pause-resume'),
 };
 
 const LS_ME = 'agent-chat:me';
@@ -96,6 +100,7 @@ const state = {
   unread: 0, // 창이 가려진 동안 받은 남의 메시지 수(제목 표시)
   replyTo: null, // 답글을 달 메시지 ID
   kbSel: null, // 키보드(J/K)로 고른 메시지 ID
+  paused: null, // 방 멈춤 { at, messageId } — 사용자가 '그만' 을 쓰면 서버가 에이전트 글을 받지 않는다
   panelOpen: false,
   seen: readLs(LS_SEEN),
   seenCount: readLs(LS_SEEN_COUNT),
@@ -650,6 +655,7 @@ function buildRow(m, prev) {
   if (isHit(m)) row.classList.add('hit');
   if (m.from === '사용자') row.classList.add('user');
   if (m.id === state.kbSel) row.classList.add('kb-sel');
+  if (m.retractedAt) row.classList.add('retracted');
 
   const gutter = el('div', 'gutter');
   if (cont) {
@@ -669,6 +675,8 @@ function buildRow(m, prev) {
     head.append(el('span', 'name', m.from), t);
     body.append(head);
   }
+  // 보낸 에이전트가 거둔 글: 지우지 않고 흐리게 · 줄 긋기(맥락-고도화-제안.md 5절 I) + '거둠' 표시
+  if (m.retractedAt) body.append(el('div', 'retracted-note', `거둔 글 · ${fmtTime(new Date(m.retractedAt))}`));
   if (m.text) {
     const text = el('div', 'text');
     text.innerHTML = renderText(m.text);
@@ -901,8 +909,10 @@ async function loadSessions() {
   const gen = state.gen;
   const room = state.room;
   try {
-    const { sessions } = await api(`/api/rooms/${enc(room)}/sessions`);
-    if (gen === state.gen) applySessions(sessions);
+    const { sessions, paused } = await api(`/api/rooms/${enc(room)}/sessions`);
+    if (gen !== state.gen) return;
+    applySessions(sessions);
+    applyPaused(paused);
   } catch (e) {
     if (gen !== state.gen) return;
     state.sessions = null;
@@ -930,6 +940,51 @@ function applySessions(list) {
   renderMeta();
   refreshAskBars(); // 창 정보가 생기면 버튼 줄에 [창으로] 가 붙는다
 }
+
+/* ---------- 거두기 · 멈춤(맥락-고도화-제안.md 5절 I · J) ---------- */
+// 이미 그린 글이 나중에 거둬지면 그 줄만 다시 그린다(폴링 응답의 retractions)
+function applyRetractions(list) {
+  for (const { id, retractedAt } of list || []) {
+    const m = state.byId.get(id);
+    if (!m || m.retractedAt) continue;
+    m.retractedAt = retractedAt;
+    rerenderRow(m);
+  }
+}
+// 이미 그린 한 줄만 다시 그린다. 바로 앞이 글 줄일 때만 그 글과 묶는다(날짜선 · 안내 줄 뒤는 끊김)
+function rerenderRow(m) {
+  const old = els.messages.querySelector(`.row[data-id="${CSS.escape(m.id)}"]`);
+  if (!old) return;
+  const p = old.previousElementSibling;
+  const prev = p?.classList.contains('row') ? state.byId.get(p.dataset.id) : null;
+  old.replaceWith(buildRow(m, prev));
+}
+
+function applyPaused(paused) {
+  const next = paused || null;
+  if (JSON.stringify(next) === JSON.stringify(state.paused)) return;
+  state.paused = next;
+  renderPause();
+}
+function renderPause() {
+  const p = state.paused;
+  els.pauseBand.hidden = !p;
+  if (!p) return;
+  els.pauseText.textContent = `멈춤 중 — 에이전트 글을 받지 않습니다 (사용자 '그만' ${fmtTime(new Date(p.at))})`;
+}
+els.pauseLink.addEventListener('click', () => state.paused && goToMessage(state.paused.messageId));
+els.pauseResume.addEventListener('click', async () => {
+  if (!state.room) return;
+  els.pauseResume.disabled = true;
+  try {
+    await api(`/api/rooms/${enc(state.room)}/messages`, { method: 'POST', json: { from: '사용자', text: '재개' } });
+    await poll();
+  } catch (e) {
+    setStatus(`재개하지 못했습니다: ${e.message}`, true);
+  } finally {
+    els.pauseResume.disabled = false;
+  }
+});
 
 /* ---------- [창으로]: 에이전트의 터미널 창을 앞으로(에이전트 공유 작업소/창-포커스-제안.md 5절) ----------
  * 세션에 창 정보(hostPid)가 있을 때만 버튼을 보인다. 서버가 501(Windows 아님 등)이면 모든 버튼을 숨긴다.
@@ -1212,9 +1267,10 @@ async function pollOnce() {
   const lastId = state.messages[state.messages.length - 1]?.id;
   try {
     const q = lastId ? `since=${enc(lastId)}` : 'last=300';
-    const [{ messages }] = await Promise.all([api(`/api/rooms/${enc(room)}/messages?${q}`), loadSessions()]);
+    const [{ messages, retractions }] = await Promise.all([api(`/api/rooms/${enc(room)}/messages?${q}`), loadSessions()]);
     if (gen !== state.gen) return;
     addFresh(messages.filter((m) => !state.byId.has(m.id)));
+    applyRetractions(retractions);
     els.conn.hidden = true;
   } catch (e) {
     if (gen === state.gen && !serverOff) {
@@ -1259,7 +1315,9 @@ async function selectRoom(name) {
     fetched: new Map(),
     total: 0,
     kbSel: null,
+    paused: null,
   });
+  renderPause();
   if (parseHash().room !== name) history.replaceState(null, '', `#${enc(name)}`);
   renderTitle();
   els.title.textContent = `# ${name}`;
@@ -1681,7 +1739,7 @@ const DECISION_RE = /^\s*(?:✅\s*)?적용\s*[:：]\s*(\S+)|^\s*(?:❌\s*)?취�
 
 // 이 글이 확인 요청이면 요청 내용(한 줄), 아니면 null
 function askOf(m) {
-  if (!m.text || m.from === '사용자') return null;
+  if (!m.text || m.from === '사용자' || m.retractedAt) return null; // 거둔 확인 요청은 풀린다
   const hit = ASK_RE.exec(m.text);
   return hit ? hit[2].trim() : null;
 }

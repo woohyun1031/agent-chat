@@ -51,6 +51,12 @@
         </div>
       </header>
       <div id="conn" class="conn" role="alert" hidden></div>
+      <div id="pause-band" class="pause-band" role="status" hidden>
+        <svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5v14M15 5v14"/></svg>
+        <span class="pause-text"></span>
+        <button type="button" class="pause-link ghost">그 글로</button>
+        <button type="button" class="pause-resume btn-primary">재개</button>
+      </div>
 
       <div class="chat-body">
         <section id="messages" class="messages" aria-live="polite"></section>
