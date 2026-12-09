@@ -50,10 +50,14 @@ async function startServer(t) {
 }
 
 test('DELETE /api/rooms/:room 은 방을 지우고 폴더를 보관하며 계약대로 응답한다', async (t) => {
-  const { root, api } = await startServer(t);
+  const { root, base, api } = await startServer(t);
   const room = encodeURIComponent('지울 방');
   assert.equal((await api('/api/rooms', { method: 'POST', body: { name: '지울 방' } })).status, 201);
-  assert.equal((await api(`/api/rooms/${room}/messages`, { method: 'POST', body: { from: '사용자', text: '안녕' } })).status, 201);
+  // '사용자' 글은 화면(같은 Origin)에서만 받는다(간이 이름 잠금)
+  const userPost = await api(`/api/rooms/${room}/messages`, {
+    method: 'POST', body: { from: '사용자', text: '안녕' }, headers: { Origin: base },
+  });
+  assert.equal(userPost.status, 201);
 
   const res = await api(`/api/rooms/${room}`, { method: 'DELETE' });
   assert.equal(res.status, 200);

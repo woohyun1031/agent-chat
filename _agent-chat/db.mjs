@@ -5,7 +5,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  ChatError, MAX_TEXT, ROOT, isAddressedTo, newId, parseMessage, stamp, validFrom, validId, validRoomName,
+  ChatError, MAX_TEXT, ROOT, USER_NAME, isAddressedTo, newId, parseDecision, parseMessage, stamp, validFrom, validId, validRoomName,
 } from './lib.mjs';
 
 const MAX_ATTACHMENT = 20 * 1024 * 1024;
@@ -517,6 +517,17 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
             activity_at = CASE WHEN activity = 'blocked' THEN NULL ELSE activity_at END,
             activity = CASE WHEN activity = 'blocked' THEN NULL ELSE activity END
             WHERE room = ? AND session_id = ?`).run(at, room, sessionId);
+        }
+      } else if (sender.trim() === USER_NAME) {
+        // 사용자 결정("✅ 적용: <ID>" · "❌ 취소: <ID>" — 화면 [적용] · [취소]): 그 확인 요청을 낸 세션의 확인 대기를 푼다.
+        // 사용자 이름 글은 화면에서만 들어오므로(server.mjs 간이 이름 잠금) 에이전트가 스스로 풀 수 없다.
+        // 그 뒤에 낸 새 확인 요청(activity_at 이 더 늦음)은 그대로 둔다
+        const decision = parseDecision(body);
+        const request = decision && getMessageRow.get(room, decision.id);
+        if (request?.session_id && ASK_RE.test(request.text)) {
+          db.prepare(`UPDATE session_rooms SET activity = NULL, activity_note = NULL, activity_at = NULL
+            WHERE room = ? AND session_id = ? AND activity = 'blocked' AND (activity_at IS NULL OR activity_at <= ?)`)
+            .run(room, request.session_id, request.at);
         }
       }
       const attach = db.prepare('UPDATE attachments SET message_id = ? WHERE id = ? AND room = ? AND message_id IS NULL');

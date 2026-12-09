@@ -10,7 +10,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { ChatError, MAX_TEXT, ROOT, listRoomFiles, readRoomFile, validFrom, validId, validRoomName } from './lib.mjs';
+import {
+  ChatError, MAX_TEXT, ROOT, USER_NAME, USER_NAME_LOCKED, listRoomFiles, readRoomFile, validFrom, validId, validRoomName,
+} from './lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -294,6 +296,10 @@ async function handle(req, res) {
       }
       if (req.method === 'POST') {
         const m = messageBody(await readJson(req));
+        // 간이 이름 잠금: '사용자' 이름 글은 채팅 화면(브라우저 — 같은 Origin 머리글이 붙는다)에서만 받는다.
+        // CLI · 스크립트(Origin 없음)는 거절해 에이전트가 실수 · 속임으로 사용자 이름을 쓰지 못하게 한다(머리글을 꾸미는 것까지는 못 막음).
+        // 세션 글은 이름을 세션에서 정하므로 from 과 상관없다
+        if (!m.sessionId && m.from === USER_NAME && !origin) throw new ChatError(403, USER_NAME_LOCKED);
         // 409 { error, stale: [메시지…] } — 세션이 읽은 뒤에 우선 글(사용자 · 나 지목 · @all)이 있을 때(force 면 통과)
         const opts = { replyTo: m.replyTo, attachmentIds: m.attachmentIds };
         if (m.sessionId) opts.sessionId = m.sessionId;

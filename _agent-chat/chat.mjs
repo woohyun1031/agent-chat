@@ -19,8 +19,11 @@ import { promisify } from 'node:util';
 import {
   ChatError,
   formatLocal,
+  parseDecision,
   pickWindowOwner,
   shouldWakeForMessage,
+  USER_NAME,
+  USER_NAME_LOCKED,
   validId,
   wakeFor,
 } from './lib.mjs';
@@ -175,6 +178,8 @@ async function cmdPost(opts) {
   const room = need(opts, 'room');
   const sessionId = opts['session-id'] === undefined ? null : need(opts, 'session-id');
   const from = sessionId ? (typeof opts.from === 'string' ? opts.from : '') : need(opts, 'from');
+  // 간이 이름 잠금: 서버도 거절하지만, 보내기 전에 이유를 알려 준다
+  if (!sessionId && from.trim() === USER_NAME) throw new ChatError(2, USER_NAME_LOCKED);
   const replyTo = opts['reply-to'] === undefined ? null : need(opts, 'reply-to');
   if (replyTo && !validId(replyTo)) throw new ChatError(2, '--reply-to 값이 메시지 ID 형식이 아닙니다');
   const basedOn = opts['based-on'] === undefined ? null : need(opts, 'based-on');
@@ -237,7 +242,22 @@ async function cmdWait(opts) {
   const skippedFrom = new Set();
 
   // --mentions: 세션이 있으면 세션명 지목 · 리더 규칙(lib.mjs wakeFor), 없으면 예전처럼 이름 지목 + 모든 사용자 글
-  const addressedToMe = (message) => (sessionId
+  // 사용자가 내 글에 단 답글 · 내 확인 요청에 대한 결정(✅ 적용 · ❌ 취소)은 지목이 없어도 나를 깨운다.
+  // 그 원글이 내 것인지는 처음 볼 때 한 번 물어보고 기억한다
+  const mine = new Map(); // 메시지 ID → 내 글인가
+  const isMine = (m) => (sessionId ? m.sessionId === sessionId : m.from === me);
+  const targetsOf = (m) => [m.replyTo, parseDecision(m.text)?.id].filter(Boolean);
+  const learnMine = async (messages) => {
+    for (const m of messages) {
+      if (isMine(m)) mine.set(m.id, true);
+      if (m.from !== USER_NAME) continue;
+      for (const id of targetsOf(m)) {
+        if (!mine.has(id)) mine.set(id, await getMessage(room, id).then(isMine, () => false));
+      }
+    }
+  };
+  const aboutMine = (m) => m.from === USER_NAME && targetsOf(m).some((id) => mine.get(id));
+  const addressedToMe = (message) => aboutMine(message) || (sessionId
     ? wakeFor(message, { names, sessionId, leader: info.leader })
     : shouldWakeForMessage(message, me));
   const select = (messages, countSkipped = false) => {
@@ -278,6 +298,7 @@ async function cmdWait(opts) {
       if (sessionId && opts.mentions !== undefined && fresh.some((m) => m.from === '사용자')) {
         info.leader = (await roomSessions(room).catch(() => null))?.leader ?? info.leader;
       }
+      if (opts.mentions !== undefined) await learnMine(fresh);
       const selected = select(fresh);
       if (!selected.length) {
         select(fresh, true);
@@ -286,12 +307,18 @@ async function cmdWait(opts) {
         if (settleMs) await sleep(settleMs); // 연달아 오는 메시지를 한 번에 받는다
         const all = await readMessages(room, { since: cursor });
         if (!all.length) continue; // 동기화 중 잠시 읽히지 않으면 다음 poll 에서 다시 시도한다
+        if (opts.mentions !== undefined) await learnMine(all);
         const visible = select(all, true);
         if (!visible.length) {
           cursor = all.at(-1).id;
           continue;
         }
         printSkipped();
+        // 사용자 결정은 한 줄로 먼저 알린다: "사용자 ✅ 적용 → <요청 ID> (내 요청)"
+        for (const m of visible) {
+          const d = m.from === USER_NAME && parseDecision(m.text);
+          if (d) process.stdout.write(`${USER_NAME} ${d.label} → ${d.id}${mine.get(d.id) ? ' (내 요청)' : ''}\n`);
+        }
         printMessages(visible);
         process.stdout.write(`CURSOR ${all.at(-1).id}\n`);
         await saveCursor(room, sessionId, all.at(-1).id);

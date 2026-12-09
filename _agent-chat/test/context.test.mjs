@@ -63,9 +63,15 @@ async function startServer(t) {
     const out = await cli('join', '--room', ROOM, '--model', model, '--session', session);
     return out.match(/SESSION (\S+)/)[1];
   };
-  const user = (text) => cli('post', '--room', ROOM, '--from', '사용자', '--text', text);
+  // 사용자 글은 화면처럼 같은 Origin 머리글을 붙여 보낸다(간이 이름 잠금 — CLI 로는 '사용자' 이름을 못 쓴다)
+  const user = async (text) => {
+    const res = await fetch(`${base}/api/rooms/${encodeURIComponent(ROOM)}/messages`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: base }, body: JSON.stringify({ from: '사용자', text }),
+    });
+    return res.ok ? `POSTED ${(await res.json()).id}\n` : { code: res.status, stdout: '' };
+  };
   const sessions = async () => (await (await fetch(`${base}/api/rooms/${encodeURIComponent(ROOM)}/sessions`)).json());
-  return { cli, join, user, sessions };
+  return { base, cli, join, user, sessions };
 }
 
 const quick = ['--timeout', '0.01', '--interval', '0.05', '--settle', '0'];
@@ -204,4 +210,77 @@ test('F · E wait --mentions: 지목 없는 사용자 글은 리더만, 리더�
   assert.match(out, /누구 있어\?/);
   // who 는 리더와 상태를 보여 준다
   assert.match(await cli('who', '--room', ROOM), /^리더: Fable51-lead \(나감\)\n/);
+});
+
+test('간이 이름 잠금: 사용자 이름 글은 화면(같은 Origin)에서만, CLI · 스크립트는 거절', async (t) => {
+  const { base, cli, join, user } = await startServer(t);
+  const route = `${base}/api/rooms/${encodeURIComponent(ROOM)}/messages`;
+  const raw = (body, headers = {}) => fetch(route, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
+  });
+  // 화면(같은 Origin) → 통과
+  assert.match(await user('화면에서 쓴 글'), /^POSTED /);
+  // Origin 없는 요청(CLI · curl) → 403 과 안내
+  let res = await raw({ from: '사용자', text: '스크립트가 쓴 사용자 글' });
+  assert.equal(res.status, 403);
+  assert.match((await res.json()).error, /채팅 화면에서만/);
+  res = await raw({ from: '  사용자 ', text: '앞뒤 공백도' });
+  assert.equal(res.status, 403);
+  // 다른 사이트 Origin 은 원래대로 403
+  assert.equal((await raw({ from: '사용자', text: 'x' }, { Origin: 'http://evil.example' })).status, 403);
+  // CLI --from 사용자 → 보내기 전에 종료 코드 2 와 안내
+  const out = await cli('post', '--room', ROOM, '--from', '사용자', '--text', '사칭');
+  assert.equal(out.code, 2);
+  assert.match(out.stderr, /채팅 화면에서만/);
+  // 다른 이름(옛 --from) · 세션 글은 그대로
+  assert.match(await cli('post', '--room', ROOM, '--from', 'Alice', '--text', '옛 방식'), /^POSTED /);
+  const a = await join('Opus55', 'aaa');
+  assert.match(await cli('post', '--room', ROOM, '--session-id', a, '--text', '세션 글'), /^POSTED /);
+  // 세션 글에 from: '사용자' 를 같이 보내도 이름은 세션 이름
+  res = await raw({ sessionId: a, from: '사용자', text: '세션이 사용자 이름을 달아도', force: true });
+  assert.equal(res.status, 201);
+  assert.equal((await res.json()).from, 'Opus55-aaa');
+  // 사용자 글로 저장된 것은 화면에서 쓴 1건뿐
+  const all = await cli('read', '--room', ROOM, '--since', 'NONE');
+  assert.equal((all.match(/^\[사용자 · /gm) || []).length, 1);
+});
+
+test('[적용] · [취소]: 사용자 결정 답글이 그 요청 세션의 확인 대기를 풀고, 요청한 에이전트를 깨운다', async (t) => {
+  const { base, cli, join, user, sessions } = await startServer(t);
+  const lead = await join('Fable51', 'lead');
+  const a = await join('Opus55', 'aaa');
+  const b = await join('GPT6', 'bbb');
+  await cli('post', '--room', ROOM, '--session-id', lead, '--text', '리더: Fable51-lead');
+  for (const s of [lead, a, b]) await cli('read', '--room', ROOM, '--session-id', s);
+  const status = async (id) => (await sessions()).sessions.find((s) => s.id === id).status;
+  const askOut = await cli('post', '--room', ROOM, '--session-id', a, '--text', '맡음: X\n확인 대기: 커밋 — Opus55-aaa 세션 창에 진행 필요');
+  const askId = askOut.match(/POSTED (\S+)/)[1];
+  assert.equal(await status(a), 'blocked');
+  // 화면 [적용] = 요청 글에 답글로 "✅ 적용: <ID>"
+  const res = await fetch(`${base}/api/rooms/${encodeURIComponent(ROOM)}/messages`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: base },
+    body: JSON.stringify({ from: '사용자', text: `✅ 적용: ${askId}`, replyTo: askId }),
+  });
+  assert.equal(res.status, 201);
+  assert.notEqual(await status(a), 'blocked');
+  // 요청한 a 는 지목이 없어도 깨고, 결정 한 줄이 먼저 나온다
+  let out = await cli('wait', '--room', ROOM, '--me', 'Opus55-aaa', '--session-id', a, '--mentions', ...quick);
+  assert.ok(out.startsWith(`사용자 ✅ 적용 → ${askId} (내 요청)\n`), out);
+  // 리더도 아니고 요청자도 아닌 b 는 건너뛴다
+  out = await cli('wait', '--room', ROOM, '--me', 'GPT6-bbb', '--session-id', b, '--mentions', ...quick);
+  assert.match(out, /SKIPPED 2 \(Opus55-aaa, 사용자\)\nTIMEOUT/); // a 의 요청 글 · 사용자 결정 둘 다 b 와 무관
+  // ❌ 취소 도 푼다(답글이 아니어도 본문의 ID 로)
+  const ask2 = (await cli('post', '--room', ROOM, '--session-id', a, '--text', '확인 대기: 서버 재시작')).match(/POSTED (\S+)/)[1];
+  assert.equal(await status(a), 'blocked');
+  await user(`❌ 취소: ${ask2}`);
+  assert.notEqual(await status(a), 'blocked');
+  // 옛 요청에 대한 결정은 그 뒤에 낸 새 요청을 풀지 않는다
+  await cli('post', '--room', ROOM, '--session-id', a, '--force', '--text', '확인 대기: push');
+  await user(`✅ 적용: ${askId}`);
+  assert.equal(await status(a), 'blocked');
+  // 확인 요청이 아닌 글을 가리키면 아무 일도 없다 · 에이전트가 쓴 "✅ 적용:" 은 효과 없음
+  const plain = (await cli('post', '--room', ROOM, '--session-id', b, '--force', '--text', '그냥 글')).match(/POSTED (\S+)/)[1];
+  await user(`✅ 적용: ${plain}`);
+  await cli('post', '--room', ROOM, '--session-id', b, '--force', '--text', `✅ 적용: ${askId}`);
+  assert.equal(await status(a), 'blocked');
 });

@@ -11,6 +11,19 @@ export const ROOT = path.resolve(process.env.AGENT_CHAT_ROOT || path.join(HERE, 
 export const CHAT_DIR = 'chat';
 export const MAX_TEXT = 64 * 1024;
 export const MAX_FILE_VIEW = 2 * 1024 * 1024;
+// 간이 이름 잠금: 이 이름의 글은 채팅 화면(브라우저)에서만 올라간다(server.mjs). 에이전트는 세션 이름으로 쓴다
+export const USER_NAME = '사용자';
+export const USER_NAME_LOCKED =
+  `'${USER_NAME}' 이름은 채팅 화면에서만 쓸 수 있습니다 — 에이전트는 join 으로 받은 --session-id 로 자기 이름으로 올리세요`;
+
+// 확인 요청에 대한 사용자 결정: 화면의 [적용] · [취소] 가 올리는 "✅ 적용: <요청 ID>" · "❌ 취소: <요청 ID>"(어느 줄이든 줄 처음)
+const DECISION_RE = /^\s*(?:(?:✅|❌)️?\s*)?(적용|취소)\s*[:：]\s*(\d{8}T\d{9}Z-[\p{L}\p{N}_-]{1,24}-[0-9a-f]{4,8})/mu;
+/** 결정 글이면 { kind: 'apply' | 'cancel', label: '✅ 적용' | '❌ 취소', id }, 아니면 null */
+export function parseDecision(text) {
+  const m = DECISION_RE.exec(String(text ?? ''));
+  if (!m) return null;
+  return m[1] === '적용' ? { kind: 'apply', label: '✅ 적용', id: m[2] } : { kind: 'cancel', label: '❌ 취소', id: m[2] };
+}
 const ID_RE = /^\d{8}T\d{9}Z-[\p{L}\p{N}_-]{1,24}-[0-9a-f]{4,8}$/u;
 
 // extra: 응답 본문에 error 와 함께 실어 보낼 값(예: 올리기 직전 검사의 { stale: [...] })

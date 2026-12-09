@@ -80,7 +80,7 @@ test('POST /api/shutdown 은 응답을 보낸 뒤 DB 를 닫고 종료 코드 0 
   assert.equal(made.status, 201);
   const post = await fetch(`${base}/api/rooms/${room}/messages`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Origin: base }, // '사용자' 글은 화면에서만(간이 이름 잠금)
     body: JSON.stringify({ from: '사용자', text: '끄기 전 메시지' }),
   });
   assert.equal(post.status, 201);
