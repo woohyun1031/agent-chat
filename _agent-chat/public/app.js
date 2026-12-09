@@ -22,6 +22,7 @@ const els = {
   meta: $('#room-meta'),
   toggleFiles: $('#toggle-files'),
   copyInvite: $('#copy-invite'),
+  foldAgents: $('#fold-agents'),
   messages: $('#messages'),
   jump: $('#jump'),
   drop: $('#drop'),
@@ -72,6 +73,7 @@ const LS_SEEN_COUNT = 'agent-chat:seen-count';
 const LS_DRAFT = 'agent-chat:draft';
 const LS_NOTIFY = 'agent-chat:notify';
 const LS_THEME = 'agent-chat:theme';
+const LS_FOLD = 'agent-chat:fold-agents';
 // 화면에 그림으로 보여 줄 첨부(서버도 이 형식만 inline 으로 준다)
 const INLINE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
@@ -109,6 +111,8 @@ const state = {
   extrasFailed: new Set(), // 마지막 조회가 실패한(500 · 연결) 항목 — 'pins' · 'tasks'
   summaries: [], // 기록 압축 요약 { no, uptoId, file }
   panelOpen: false,
+  expanded: new Set(), // [더 보기] 로 펼친 긴 글 ID
+  openFolds: new Set(), // 펼친 '에이전트 대화' 묶음(첫 글 ID)
   seen: readLs(LS_SEEN),
   seenCount: readLs(LS_SEEN_COUNT),
   drafts: readLs(LS_DRAFT),
@@ -126,6 +130,7 @@ const ICONS = {
   window: '<path d="M14 3h7v7M21 3l-9 9M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
   x: '<path d="M18 6 6 18M6 6l12 12"/>',
   arrow: '<path d="M7 17 17 7M8 7h9v9"/>',
+  chevron: '<path d="m6 9 6 6 6-6"/>',
 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
 function icon(name, size = 16) {
@@ -477,6 +482,7 @@ const HEADING_RE = /^(#{1,6})\s+(.*?)\s*#*\s*$/;
 const QUOTE_RE = /^&gt;\s?(.*)$/;
 const HR_RE = /^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
 const TASK_RE = /^\[([ xX])\]\s+(.*)$/;
+const BASIS_RE = /^\s*근거\s*[:：]/;
 
 const isTableSep = (line) => line.includes('|') && line.includes('-') && TABLE_SEP_RE.test(line);
 function splitRow(line) {
@@ -571,6 +577,10 @@ function renderBlocks(esc) {
       }
       out.push(renderList(items));
       i = j - 1;
+    } else if (BASIS_RE.test(line)) {
+      // 글 끝의 '근거:' 줄(AGENTS.md 4절 쓰는 규칙) — 작고 흐리게
+      flush();
+      out.push(`<p class="md-p md-basis">${renderInline(line)}</p>`);
     } else para.push(line);
   }
   flush();
@@ -652,10 +662,29 @@ function quoteEl(m) {
   return q;
 }
 
-/** 메시지 한 줄. 같은 사람이 5분 안에 이어 쓴 것은 이름 · 아바타 없이 붙인다(cont). 답글은 늘 머리를 단다 */
+// 긴 글 접기: 본문은 늘 15줄 높이로 묶어 두고(.clamped), 그린 뒤 실제로 넘치는 글에만 흐림(.over)과 [더 보기]를 단다(checkClamps)
+const CLAMP_LINES = 15;
+
+// 에이전트끼리 대화: 사용자 글이 아니고 · 사용자(@사용자 · @내 이름 · @all)를 부르지 않고 · 사용자 글에 단 답글도 아닌 글.
+// 확인 요청(askOf) · 고정 글은 사용자가 봐야 하므로 넣지 않는다. 답글 원문을 모르면(불러온 범위 밖) 접지 않는다
+function addressesUser(text) {
+  const name = me().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[\\s(])@(사용자|${name})${MENTION_END}`, 'u').test(text);
+}
+function isChatter(m) {
+  if (!m || m.from === '사용자' || m.from === me()) return false;
+  if (m.pinned || isHit(m) || addressesUser(m.text || '') || askOf(m)) return false;
+  if (!m.replyTo) return true;
+  const parent = state.byId.get(m.replyTo);
+  return !!parent && parent.from !== '사용자' && parent.from !== me();
+}
+
+/** 메시지 한 줄. 같은 사람이 5분 안에 이어 쓴 것은 이름 · 아바타 없이 붙인다(cont). 답글은 늘 머리를 단다.
+ *  에이전트끼리 대화와 그 밖의 글 사이는 묶지 않는다(접었을 때 이름 없는 글이 남지 않게) */
 function buildRow(m, prev) {
   const d = new Date(m.at);
-  const cont = !m.replyTo && !m.pinned && prev && prev.from === m.from && sameDay(prev, m) && d - new Date(prev.at) < 5 * 60_000;
+  const cont = !m.replyTo && !m.pinned && prev && prev.from === m.from && sameDay(prev, m) && d - new Date(prev.at) < 5 * 60_000
+    && isChatter(prev) === isChatter(m);
   const row = el('article', 'row');
   row.dataset.id = m.id;
   if (cont) row.classList.add('cont');
@@ -689,6 +718,7 @@ function buildRow(m, prev) {
     const text = el('div', 'text');
     text.innerHTML = renderText(m.text);
     body.append(text);
+    if (!state.expanded.has(m.id)) row.classList.add('clamped');
   }
   if (m.attachments?.length) body.append(renderAttachments(m.attachments));
   if (askOf(m)) body.append(askBar(m)); // 확인 요청이면 [취소] [적용] [창으로]
@@ -719,6 +749,57 @@ function buildRow(m, prev) {
   return row;
 }
 
+// [더 보기] ↔ [접기]. 펼친 글은 다시 그려도(거둠 · 고정 · 방 다시 열기) 펼친 채로 둔다
+function toggleClamp(row, id, btn) {
+  const open = row.classList.contains('clamped');
+  row.classList.toggle('clamped', !open);
+  row.classList.toggle('over', !open);
+  if (open) state.expanded.add(id);
+  else state.expanded.delete(id);
+  btn.textContent = open ? '접기' : '더 보기';
+  btn.setAttribute('aria-expanded', String(open));
+  if (!open && row.getBoundingClientRect().top < els.messages.getBoundingClientRect().top) row.scrollIntoView({ block: 'start' });
+}
+
+// 보이는 글마다 실제 높이를 잰다 — 넘치면 흐림 + [더 보기], 펼친 글이 15줄을 넘으면 [접기], 아니면 버튼 없음.
+// 그릴 때 · 묶음을 펼 때 · 원문 보기 · 창 폭이 바뀔 때 부른다. 숨은 글(에이전트 대화 접힘)은 보일 때 잰다.
+// 먼저 모두 읽고 나서 고친다(읽기 · 쓰기를 섞으면 글마다 레이아웃을 다시 계산한다)
+let clampFrame = 0;
+function checkClamps() {
+  if (clampFrame) return;
+  clampFrame = requestAnimationFrame(() => {
+    clampFrame = 0;
+    const seen = [];
+    for (const row of els.messages.querySelectorAll('.row')) {
+      if (row.hidden) continue;
+      const box = row.querySelector('.raw-text') || row.querySelector('.text');
+      if (!box) continue;
+      const clamped = row.classList.contains('clamped');
+      const over = clamped
+        ? box.scrollHeight > box.clientHeight + 2
+        : box.scrollHeight > parseFloat(getComputedStyle(box).lineHeight) * CLAMP_LINES + 2;
+      seen.push([row, clamped, over]);
+    }
+    for (const [row, clamped, over] of seen) {
+      row.classList.toggle('over', clamped && over);
+      let btn = row.querySelector('.more');
+      if (!over) {
+        btn?.remove();
+        continue;
+      }
+      if (!btn) {
+        btn = el('button', 'more');
+        btn.type = 'button';
+        btn.addEventListener('click', () => toggleClamp(row, row.dataset.id, btn));
+        (row.querySelector('.raw-text') || row.querySelector('.text')).after(btn);
+      }
+      btn.textContent = clamped ? '더 보기' : '접기';
+      btn.setAttribute('aria-expanded', String(!clamped));
+    }
+  });
+}
+addEventListener('resize', checkClamps);
+
 // 서식(렌더링) ↔ 원문(쓴 그대로) 바꿔 보기
 function toggleRaw(row, m, btn) {
   const text = row.querySelector('.text');
@@ -727,6 +808,7 @@ function toggleRaw(row, m, btn) {
     shown.remove();
     if (text) text.hidden = false;
     btn.textContent = '원문';
+    checkClamps();
     return;
   }
   const pre = el('pre', 'raw-text', m.text);
@@ -735,6 +817,7 @@ function toggleRaw(row, m, btn) {
     text.hidden = true;
   }
   btn.textContent = '서식';
+  checkClamps();
 }
 
 /* ---------- 메시지 목록 ---------- */
@@ -809,6 +892,73 @@ function place(m, { fresh = false } = {}) {
   }
 }
 
+/* ---------- 에이전트끼리 대화 접기 ----------
+ * 이어진 에이전트끼리 대화(isChatter)를 「에이전트 대화 n건 · 펼치기」 한 줄로 묶는다. 날짜선 · 안내 줄 · 요약 줄에서 끊긴다.
+ * 기본은 접힘, 머리의 [에이전트 대화 접기] 로 켜고 끄며 브라우저에 기억한다(LS_FOLD). 묶음은 첫 글 ID 로 펼침을 기억한다 */
+const foldOn = () => localStorage.getItem(LS_FOLD) !== 'off';
+function renderFoldToggle() {
+  els.foldAgents.setAttribute('aria-pressed', String(foldOn()));
+}
+function applyFolds() {
+  const on = foldOn();
+  const old = new Map([...els.messages.querySelectorAll('.fold')].map((f) => [f.dataset.key, f]));
+  const used = new Set();
+  let run = [];
+  const close = () => {
+    if (!run.length) return;
+    const key = run[0].dataset.id;
+    const open = state.openFolds.has(key);
+    const fold = old.get(key) || foldEl(key);
+    used.add(key);
+    if (fold.nextElementSibling !== run[0]) run[0].before(fold);
+    const names = [...new Set(run.map((r) => state.byId.get(r.dataset.id)?.from))].filter(Boolean);
+    fold.classList.toggle('open', open);
+    fold.setAttribute('aria-expanded', String(open));
+    fold.querySelector('.fold-label').textContent = `에이전트 대화 ${run.length}건 · ${open ? '접기' : '펼치기'}`;
+    fold.querySelector('.fold-names').textContent = names.join(', ');
+    for (const r of run) r.hidden = !open;
+    run = [];
+  };
+  for (const node of [...els.messages.children]) {
+    if (node.classList.contains('fold')) continue;
+    if (on && node.classList.contains('row') && isChatter(state.byId.get(node.dataset.id))) {
+      run.push(node);
+      continue;
+    }
+    close();
+    if (node.classList.contains('row')) node.hidden = false;
+  }
+  close();
+  for (const [key, f] of old) if (!used.has(key)) f.remove();
+  if (state.kbSel && els.messages.querySelector(`.row[data-id="${CSS.escape(state.kbSel)}"]`)?.hidden) selectRow(null);
+  checkClamps();
+}
+function foldEl(key) {
+  const fold = el('button', 'fold');
+  fold.type = 'button';
+  fold.dataset.key = key;
+  fold.append(icon('chevron', 14), el('span', 'fold-label'), el('span', 'fold-names'));
+  fold.addEventListener('click', () => {
+    if (state.openFolds.has(key)) state.openFolds.delete(key);
+    else state.openFolds.add(key);
+    applyFolds();
+  });
+  return fold;
+}
+// 접힌 묶음 안의 글을 가리키면(링크 · 알림 · 멈춤 띠) 그 묶음을 편다
+function revealRow(row) {
+  if (!row.hidden) return;
+  let p = row.previousElementSibling;
+  while (p && !p.classList.contains('fold')) p = p.previousElementSibling;
+  if (p) state.openFolds.add(p.dataset.key);
+  applyFolds();
+}
+els.foldAgents.addEventListener('click', () => {
+  localStorage.setItem(LS_FOLD, foldOn() ? 'off' : 'on');
+  renderFoldToggle();
+  applyFolds();
+});
+
 // 지금 방의 메시지를 처음부터 다시 그린다(방 열기 · 이름 바꾸기). keepScroll 이면 읽던 자리를 지킨다
 function rebuild({ keepScroll = true } = {}) {
   const atBottom = nearBottom(els.messages);
@@ -841,6 +991,7 @@ function addFresh(msgs) {
     state.participants = [m.from, ...state.participants.filter((p) => p !== m.from)];
   }
   if (hasFiles && state.panelOpen) renderAttachmentList();
+  applyFolds();
   renderMeta();
   renderTitle();
   markSeen(state.room, msgs[msgs.length - 1].id);
@@ -973,6 +1124,7 @@ function rerenderRow(m) {
   const p = old.previousElementSibling;
   const prev = p?.classList.contains('row') ? state.byId.get(p.dataset.id) : null;
   old.replaceWith(buildRow(m, prev));
+  applyFolds(); // 고정되면 에이전트 대화 묶음에서 빠지고, 새 줄은 숨김 상태를 다시 받는다
 }
 
 function applyPaused(paused) {
@@ -1126,6 +1278,7 @@ function renderSummaryLines() {
       topDone = true;
     }
   }
+  applyFolds(); // 요약 줄은 에이전트 대화 묶음을 끊는다
 }
 /* ---------- [창으로]: 에이전트의 터미널 창을 앞으로(에이전트 공유 작업소/창-포커스-제안.md 5절) ----------
  * 세션에 창 정보(hostPid)가 있을 때만 버튼을 보인다. 서버가 501(Windows 아님 등)이면 모든 버튼을 숨긴다.
@@ -1760,7 +1913,7 @@ function selectRow(row) {
   row.scrollIntoView({ block: 'nearest' });
 }
 function moveSel(step) {
-  const rows = [...els.messages.querySelectorAll('.row')];
+  const rows = [...els.messages.querySelectorAll('.row:not([hidden])')];
   if (!rows.length) return;
   const i = rows.findIndex((r) => r.dataset.id === state.kbSel);
   selectRow(rows[i < 0 ? rows.length - 1 : Math.min(rows.length - 1, Math.max(0, i + step))]);
@@ -1888,6 +2041,7 @@ function goToMessage(id) {
     );
     return;
   }
+  revealRow(box);
   box.scrollIntoView({ block: 'center', behavior: 'smooth' });
   for (const x of document.querySelectorAll('.row.flash')) x.classList.remove('flash');
   void box.offsetWidth; // 같은 메시지를 다시 눌러도 깜빡이게 애니메이션을 다시 건다
@@ -2409,6 +2563,7 @@ els.shutdown.addEventListener('click', async () => {
 async function start() {
   renderMe();
   renderNotify();
+  renderFoldToggle();
   try {
     state.info = await api('/api/info');
   } catch {

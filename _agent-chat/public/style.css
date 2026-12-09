@@ -228,6 +228,22 @@ code { font-family: "D2Coding", Consolas, monospace; font-size: 0.88em; backgrou
 .head time { font-size: var(--fs-xs); color: var(--muted); }
 .tag { font-size: var(--fs-xs); color: var(--muted); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 0 5px; }
 .text { line-height: 1.55; word-break: break-word; overflow-wrap: anywhere; }
+/* 읽기 폭: 본문 한 줄 한글 약 50자 · 영문 섞이면 70자 안팎 */
+.row .body { max-width: 46em; }
+/* 긴 글 접기(15줄) — 끝을 흐리게 하고 [더 보기] */
+.row.clamped .text, .row.clamped .raw-text { max-height: calc(1.55em * 15); overflow: hidden; }
+.row.clamped.over .text, .row.clamped.over .raw-text { mask-image: linear-gradient(to bottom, #000 calc(100% - 2.5em), transparent); }
+.more { display: inline-flex; margin-top: 2px; padding: 2px 0; background: none; border: 0; font-size: var(--fs-sm); font-weight: 600; color: var(--accent); }
+.more:hover { text-decoration: underline; text-underline-offset: 2px; }
+/* 글 끝 '근거:' 줄 — 작고 흐리게 */
+.text .md-basis { font-size: var(--fs-xs); color: var(--muted); line-height: 1.5; }
+/* 에이전트끼리 대화 묶음 한 줄 */
+.fold { display: flex; align-items: center; gap: 6px; max-width: calc(100% - 92px); margin: 2px var(--sp-4) 2px 64px; padding: 2px 8px; background: none; border: 0; border-radius: var(--r-sm); font-size: var(--fs-sm); color: var(--muted); text-align: left; }
+.fold:hover { background: var(--bg-soft); color: var(--accent); }
+.fold .ic { flex-shrink: 0; transition: transform 0.15s; }
+.fold.open .ic { transform: rotate(180deg); }
+.fold-label { flex-shrink: 0; font-weight: 600; }
+.fold-names { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); }
 /* 마크다운 블록: 문단은 줄바꿈을 그대로 두고, 블록 사이는 간격으로 */
 .text > * + * { margin-top: 6px; }
 .text .md-p { margin: 0; white-space: pre-wrap; }
