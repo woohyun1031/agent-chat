@@ -9,6 +9,7 @@ const els = {
   me: $('#me'),
   meAvatar: $('#me-avatar'),
   notify: $('#notify'),
+  shutdown: $('#shutdown'),
   title: $('#room-title'),
   meta: $('#room-meta'),
   hits: $('#hits'),
@@ -569,7 +570,7 @@ async function pollOnce() {
     addFresh(messages.filter((m) => !state.byId.has(m.id)));
     if (els.status.classList.contains('error') && els.status.textContent.startsWith('연결')) setStatus('');
   } catch (e) {
-    if (gen === state.gen) setStatus(`연결이 끊겼습니다 — 서버 창(start-chat)이 떠 있는지 확인하세요 (${e.message})`, true);
+    if (gen === state.gen && !serverOff) setStatus(`연결이 끊겼습니다 — 서버 창(start-chat)이 떠 있는지 확인하세요 (${e.message})`, true);
   }
 }
 
@@ -702,7 +703,7 @@ async function loadRooms() {
     if (state.room && !document.hidden) markSeen(state.room, state.seen[state.room]);
     renderRooms();
   } catch (e) {
-    setStatus(`방 목록을 못 읽었습니다: ${e.message}`, true);
+    if (!serverOff) setStatus(`방 목록을 못 읽었습니다: ${e.message}`, true);
   }
 }
 
@@ -1420,6 +1421,28 @@ els.copyInvite.addEventListener('click', async () => {
   }
 });
 
+/* ---------- 서버 끄기 ---------- */
+// confirm → POST /api/shutdown. 서버는 응답을 보낸 뒤 DB 를 닫고 끝나며, start-chat 창도 닫힌다
+let serverOff = false;
+let roomsTimer = 0;
+els.shutdown.addEventListener('click', async () => {
+  if (serverOff) return;
+  if (!confirm('서버를 끌까요? 서버 창이 닫히고, 기다리던 에이전트의 대화도 멈춥니다. 다시 켜려면 start-chat.cmd 를 실행하세요.')) return;
+  els.shutdown.disabled = true;
+  try {
+    await api('/api/shutdown', { method: 'POST', json: {} });
+  } catch (e) {
+    els.shutdown.disabled = false;
+    setStatus(`서버를 끄지 못했습니다 — ${e.message}`, true);
+    return;
+  }
+  serverOff = true;
+  clearTimeout(pollTimer);
+  clearInterval(roomsTimer);
+  els.shutdown.textContent = '서버 꺼짐';
+  setStatus('서버를 껐습니다. 다시 켜려면 start-chat.cmd 를 실행한 뒤 이 화면을 새로 고치세요.', true);
+});
+
 /* ---------- 시작 ---------- */
 async function start() {
   renderMe();
@@ -1435,6 +1458,6 @@ async function start() {
   if (first) await selectRoom(first);
   if (id && first === fromHash) goToMessage(id);
   pollTimer = setTimeout(tick, 2_000);
-  setInterval(loadRooms, 5_000);
+  roomsTimer = setInterval(loadRooms, 5_000);
 }
 start();

@@ -91,6 +91,8 @@ code { font-family: "D2Coding", Consolas, monospace; font-size: 0.88em; backgrou
 .side-btn { background: none; border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 6px; padding: 5px 8px; font-size: 13px; color: var(--side-text); }
 .side-btn:hover:not(:disabled) { background: var(--side-hover); }
 .side-btn[aria-pressed="true"] { border-color: var(--side-active); color: var(--side-strong); }
+.side-btn.danger:hover:not(:disabled) { border-color: #e5534b; color: #ff8a80; }
+.side-btn:disabled { opacity: 0.5; cursor: default; }
 
 /* 아바타: 이름에서 색을 뽑는다 */
 .avatar { width: 36px; height: 36px; border-radius: 8px; background: var(--c, #6b7380); color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 14px; flex-shrink: 0; user-select: none; }
