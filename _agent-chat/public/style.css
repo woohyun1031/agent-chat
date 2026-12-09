@@ -118,6 +118,13 @@ code { font-family: "D2Coding", Consolas, monospace; font-size: 0.88em; backgrou
 .people { list-style: none; margin: 0; padding: 0; }
 .people button { width: 100%; display: flex; align-items: center; gap: 8px; background: none; border: 0; border-radius: 6px; padding: 5px 10px; color: var(--side-text); text-align: left; }
 .people button:hover { background: var(--side-hover); }
+/* [창으로](⧉): 창 정보가 있는 에이전트만. 항목에 마우스를 올리거나 포커스가 있을 때 보인다 */
+.people li { display: flex; align-items: center; gap: 2px; }
+.people button.person-btn { flex: 1; min-width: 0; }
+.people button.person-win { flex: 0 0 auto; width: 28px; height: 28px; justify-content: center; padding: 0; font-size: 14px; opacity: 0; }
+.people li:hover .person-win, .people li:focus-within .person-win, .people .person-win:focus-visible { opacity: 0.8; }
+.people button.person-win:hover { opacity: 1; color: var(--accent); }
+@media (hover: none) { .people button.person-win { opacity: 0.8; } }
 .people .off { opacity: 0.6; }
 .face { position: relative; display: inline-flex; flex-shrink: 0; }
 .presence-dot { position: absolute; right: -3px; bottom: -3px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--side); background: #8b949e; }
@@ -331,6 +338,8 @@ button.attach-btn { background: none; border: 0; }
 .ask-go time { flex-shrink: 0; font-size: 12px; color: var(--muted); }
 .ask-ok { flex-shrink: 0; background: none; border: 0; border-left: 1px solid var(--line); padding: 0 12px; color: var(--accent); font-weight: 700; }
 .ask-ok:hover { background: var(--accent-soft); }
+.ask-win { flex-shrink: 0; background: none; border: 0; border-left: 1px solid var(--line); padding: 0 10px; font-size: 12px; font-weight: 600; color: var(--text); white-space: nowrap; }
+.ask-win:hover { background: var(--accent-soft); color: var(--accent); }
 
 @media (max-width: 980px) {
   .panel { position: fixed; right: 0; top: 0; bottom: 0; width: min(400px, 100vw); background: var(--bg); z-index: 10; box-shadow: -4px 0 16px rgba(0, 0, 0, 0.15); }

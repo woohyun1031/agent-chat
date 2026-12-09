@@ -837,8 +837,72 @@ function applySessions(list) {
   state.sessionOnline = new Map(list.map((s) => [s.id, isOnline(s)]));
   state.sessions = list;
   state.sessionsError = '';
+  sessionCache.set(state.room, { at: Date.now(), list });
   renderPeople();
   renderMeta();
+  renderAsks(); // 창 정보가 생기면 카드에 [창으로] 가 붙는다
+}
+
+/* ---------- [창으로]: 에이전트의 터미널 창을 앞으로(에이전트 공유 작업소/창-포커스-제안.md 5절) ----------
+ * 세션에 창 정보(hostPid)가 있을 때만 버튼을 보인다. 서버가 501(Windows 아님 등)이면 모든 버튼을 숨긴다.
+ * 키 입력은 보내지 않는다 — 창을 앞으로 가져올 뿐, '진행' 은 사람이 친다 */
+const sessionCache = new Map(); // 방 → { at, list } — 확인 요청 카드는 다른 방 것도 뜨므로 방마다 세션을 기억한다
+let focusOff = false;
+const sessionFetching = new Set();
+
+// 그 방 · 그 이름의 세션 중 창 정보가 있는 것(접속 중 · 최근 것 우선). 모르면 null
+function focusTarget(room, from) {
+  if (focusOff) return null;
+  const list = sessionCache.get(room)?.list || [];
+  return list
+    .filter((s) => s.from === from && s.hostPid)
+    .sort((a, b) => Number(isOnline(b)) - Number(isOnline(a)) || Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))[0] ?? null;
+}
+
+// 지금 방이 아닌 방의 세션은 카드를 그릴 때 한 번씩(15초마다까지) 불러온다
+function refreshSessionsOf(room) {
+  if (room === state.room || sessionFetching.has(room)) return;
+  if (Date.now() - (sessionCache.get(room)?.at ?? 0) < 15_000) return;
+  sessionFetching.add(room);
+  api(`/api/rooms/${enc(room)}/sessions`)
+    .then(({ sessions }) => {
+      sessionCache.set(room, { at: Date.now(), list: sessions });
+      renderAsks();
+    })
+    .catch(() => sessionCache.set(room, { at: Date.now(), list: [] }))
+    .finally(() => sessionFetching.delete(room));
+}
+
+async function focusAgent(room, s, btn) {
+  btn.disabled = true;
+  try {
+    const r = await api(`/api/rooms/${enc(room)}/sessions/${enc(s.id)}/focus`, { method: 'POST', json: {} });
+    const title = r.title || s.from;
+    if (r.focused) setStatus(`'${title}' 창을 앞으로 가져왔습니다. 그 창에서 확인해 주세요`);
+    else if (r.flashed) setStatus(`창을 바로 앞으로 가져오지 못했습니다 — 작업표시줄에서 깜빡이는 창('${title}')을 누르세요`, true);
+    else setStatus(`${s.from} 의 창을 찾지 못했습니다 — 그 세션 창을 직접 열어 주세요`, true);
+  } catch (e) {
+    if (e.status === 501) {
+      focusOff = true; // 이 서버에서는 못 한다 — 버튼을 모두 숨긴다
+      renderPeople();
+      renderAsks();
+    }
+    setStatus(`창으로 가지 못했습니다 — ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function focusButton(room, s, className, label) {
+  const b = el('button', className, label);
+  b.type = 'button';
+  b.title = `${s.from} 의 터미널 창을 앞으로 가져옵니다${s.hostName ? ` (${s.hostName})` : ''}`;
+  b.setAttribute('aria-label', `${s.from} 창으로`);
+  b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    focusAgent(room, s, b);
+  });
+  return b;
 }
 
 // 같은 이름으로 다시 참여하면 세션이 여럿 생긴다 — 이름마다 하나(접속 중 · 최근 것)만.
@@ -883,8 +947,10 @@ function renderPeople() {
       const text = el('span', 'person');
       text.append(el('span', 'person-name', s.from), el('span', 'person-sub', statusText(s)));
       b.append(face, text);
+      b.classList.add('person-btn');
       b.addEventListener('click', () => insertMention(s.from));
       li.append(b);
+      if (s.hostPid && !focusOff) li.append(focusButton(state.room, s, 'person-win', '⧉'));
       return li;
     }),
   );
@@ -1388,7 +1454,9 @@ new ResizeObserver(() => document.documentElement.style.setProperty('--composer-
 let asksDrawn = ''; // 그려 둔 카드 ID 목록 — 같으면 다시 그리지 않는다(등장 효과 · 초점을 지킨다)
 function renderAsks() {
   const list = [...state.asks.values()].sort((a, b) => (a.id < b.id ? -1 : 1));
-  const sig = list.map((a) => a.id).join('\n');
+  for (const a of list) refreshSessionsOf(a.room);
+  // [창으로] 를 붙일 수 있게 되면(세션을 불러옴 · 501) 다시 그린다
+  const sig = list.map((a) => `${a.id}:${focusTarget(a.room, a.from)?.id ?? ''}`).join('\n');
   if (sig === asksDrawn) return;
   asksDrawn = sig;
   els.asks.hidden = !list.length;
@@ -1412,7 +1480,10 @@ function renderAsks() {
     ok.title = '확인 — 카드를 지웁니다';
     ok.setAttribute('aria-label', `${a.from} 확인 요청 지우기`);
     ok.addEventListener('click', () => dismissAsk([a.id]));
-    card.append(go, ok);
+    card.append(go);
+    const target = focusTarget(a.room, a.from);
+    if (target) card.append(focusButton(a.room, target, 'ask-win', '창으로'));
+    card.append(ok);
     return card;
   });
   if (list.length > 1) {
