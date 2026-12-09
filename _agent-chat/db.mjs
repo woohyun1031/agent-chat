@@ -8,6 +8,15 @@ import { ChatError, MAX_TEXT, ROOT, newId, parseMessage, stamp, validFrom, valid
 
 const MAX_ATTACHMENT = 20 * 1024 * 1024;
 const SESSION_TTL_MS = 60_000;
+// wait 가 끝난 뒤(답을 만드는 중) · 선언한 작업 중이 heartbeat 없이 살아 있다고 보는 시간. 지나면 나감
+const WORK_GRACE_MS = 10 * 60_000;
+const NOTE_MAX = 40;
+const ACTIVITIES = new Set(['working', 'blocked']);
+// 확인 요청 글: 어느 줄이든 줄 처음 또는 공백 · ( [ · — . - 뒤의 "확인 대기:" — 화면 카드(public/app.js ASK_RE)와 같은 규칙
+const ASK_RE = /(^|[\s(\[·—.-])확인\s*대기\s*[:：]\s*(.+)/mu;
+const OFFLINE = { status: 'offline', note: null, activityAt: null };
+const SESSION_COLS = `s.id,s.model,s.session_name,s.from_name,
+    sr.joined_at,sr.last_seen_at,sr.left_at,sr.waiting,sr.waiting_at,sr.activity,sr.activity_note,sr.activity_at`;
 const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SESSION_PART_RE = /^[\p{L}\p{N}_-]{1,20}$/u;
 
@@ -33,6 +42,32 @@ function attachmentName(name) {
     throw new ChatError(400, '첨부 파일 이름이 올바르지 않습니다');
   }
   return name;
+}
+
+// 임무 · 할 일 한 줄: 줄바꿈 · 연속 공백을 한 칸으로, 40자까지. 비면 null
+function noteText(raw) {
+  if (raw == null) return null;
+  if (typeof raw !== 'string') throw new ChatError(400, 'note 는 문자열이어야 합니다');
+  const line = raw.replace(/\s+/g, ' ').trim();
+  return line ? [...line].slice(0, NOTE_MAX).join('') : null;
+}
+
+// 세션 상태(에이전트 공유 작업소/작업중-상태-제안.md 5절 결정):
+//   나감(leave) → 선언(working · blocked, 10분 안 신호가 있을 때) → wait 중(60초 안 heartbeat) → wait 끝난 뒤 10분은 작업 중 → 나감
+//   waiting 이 NULL 이면 waiting 을 모르는 옛 heartbeat — 예전처럼 60초 안이면 대기 중
+function sessionStatus(row, now = Date.now()) {
+  if (row.left_at !== null) return OFFLINE;
+  const seen = Date.parse(row.last_seen_at);
+  const fresh = seen > now - SESSION_TTL_MS;
+  const recent = seen > now - WORK_GRACE_MS;
+  if (ACTIVITIES.has(row.activity) && recent) {
+    return { status: row.activity, note: row.activity_note ?? null, activityAt: row.activity_at ?? null };
+  }
+  if (row.waiting == null) return fresh ? { status: 'waiting', note: null, activityAt: null } : OFFLINE;
+  if (row.waiting === 1 && fresh) return { status: 'waiting', note: null, activityAt: row.waiting_at ?? null };
+  // wait 가 끝났다고 알렸거나(0), 알리지 못하고 죽었으면(1 인데 60초 넘음) 마지막 신호부터 10분은 작업 중
+  if (recent) return { status: 'working', note: null, activityAt: row.waiting === 0 ? row.waiting_at : row.last_seen_at };
+  return OFFLINE;
 }
 
 function messageFromRow(row, attachments) {
@@ -101,6 +136,12 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     db.exec('ALTER TABLE messages ADD COLUMN session_id TEXT REFERENCES sessions(id)');
   }
   db.exec('CREATE INDEX IF NOT EXISTS messages_session_id ON messages(session_id)');
+  // 세션 상태 열(대기 중 · 작업 중 · 확인 대기). 이전 DB 에는 없으므로 기존 행을 지우지 않고 추가한다
+  const sessionRoomCols = new Set(db.prepare('PRAGMA table_info(session_rooms)').all().map((c) => c.name));
+  for (const [col, type] of [['waiting', 'INTEGER'], ['waiting_at', 'TEXT'], ['activity', 'TEXT'],
+    ['activity_note', 'TEXT'], ['activity_at', 'TEXT']]) {
+    if (!sessionRoomCols.has(col)) db.exec(`ALTER TABLE session_rooms ADD COLUMN ${col} ${type}`);
+  }
 
   const insertRoom = db.prepare('INSERT OR IGNORE INTO rooms(name) VALUES (?)');
   const roomExists = db.prepare('SELECT 1 FROM rooms WHERE name = ?');
@@ -217,12 +258,17 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     return { name: room, deletedMessages, archivedAs };
   }
 
-  const sessionRow = db.prepare(`SELECT s.id,s.model,s.session_name,s.from_name,
-    sr.joined_at,sr.last_seen_at,sr.left_at FROM sessions s
+  const sessionRow = db.prepare(`SELECT ${SESSION_COLS} FROM sessions s
     JOIN session_rooms sr ON sr.session_id = s.id
     WHERE sr.room = ? AND s.id = ?`);
 
+  function requireSessionId(id) {
+    if (typeof id !== 'string' || !SESSION_ID_RE.test(id)) throw new ChatError(400, '세션 ID가 올바르지 않습니다');
+  }
+
+  // online 은 예전 화면 · CLI 호환용(= status 가 offline 이 아님)
   function sessionView(row) {
+    const { status, note, activityAt } = sessionStatus(row);
     return {
       id: row.id,
       from: row.from_name,
@@ -230,7 +276,10 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
       sessionName: row.session_name,
       joinedAt: row.joined_at,
       lastSeenAt: row.last_seen_at,
-      online: row.left_at === null && Date.parse(row.last_seen_at) > Date.now() - SESSION_TTL_MS,
+      online: status !== 'offline',
+      status,
+      note,
+      activityAt,
     };
   }
 
@@ -240,7 +289,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     let from;
     const now = new Date().toISOString();
     if (id !== null) {
-      if (typeof id !== 'string' || !SESSION_ID_RE.test(id)) throw new ChatError(400, '세션 ID가 올바르지 않습니다');
+      requireSessionId(id);
       const existing = db.prepare('SELECT from_name FROM sessions WHERE id = ?').get(id);
       if (!existing) throw new ChatError(404, '세션이 없습니다');
       from = existing.from_name;
@@ -258,30 +307,55 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
         db.prepare('INSERT INTO sessions(id,model,session_name,from_name,created_at) VALUES (?,?,?,?,?)')
           .run(id, model, sessionName, from, now);
       }
-      db.prepare(`INSERT INTO session_rooms(session_id,room,joined_at,last_seen_at,left_at)
-        VALUES (?,?,?,?,NULL) ON CONFLICT(session_id,room) DO UPDATE SET
-        joined_at = excluded.joined_at, last_seen_at = excluded.last_seen_at, left_at = NULL`)
-        .run(id, room, now, now);
+      // 막 들어온 세션은 wait 를 걸기 전까지 읽고 쓰는 중이므로 waiting = 0(작업 중)에서 시작한다
+      db.prepare(`INSERT INTO session_rooms(session_id,room,joined_at,last_seen_at,left_at,waiting,waiting_at)
+        VALUES (?,?,?,?,NULL,0,?) ON CONFLICT(session_id,room) DO UPDATE SET
+        joined_at = excluded.joined_at, last_seen_at = excluded.last_seen_at, left_at = NULL,
+        waiting = 0, waiting_at = excluded.waiting_at`)
+        .run(id, room, now, now, now);
       db.exec('COMMIT');
     } catch (err) { db.exec('ROLLBACK'); throw err; }
     return sessionView(sessionRow.get(room, id));
   }
 
-  function heartbeatSession(room, id) {
+  // waiting: true(wait 가 도는 중) · false(wait 가 끝남) · 생략(옛 CLI — NULL 로 두어 예전처럼 본다)
+  // waiting_at 은 값이 바뀔 때만 새로 적는다(대기 · 작업이 언제 시작됐는지)
+  function heartbeatSession(room, id, { waiting } = {}) {
     requireRoom(room);
-    if (typeof id !== 'string' || !SESSION_ID_RE.test(id)) throw new ChatError(400, '세션 ID가 올바르지 않습니다');
+    requireSessionId(id);
+    if (waiting !== undefined && typeof waiting !== 'boolean') throw new ChatError(400, 'waiting 은 true · false 여야 합니다');
+    const w = waiting === undefined ? null : Number(waiting);
     const now = new Date().toISOString();
-    const result = db.prepare('UPDATE session_rooms SET last_seen_at = ? WHERE room = ? AND session_id = ? AND left_at IS NULL')
-      .run(now, room, id);
+    const result = db.prepare(`UPDATE session_rooms SET last_seen_at = ?,
+      waiting_at = CASE WHEN waiting IS ? THEN waiting_at ELSE ? END, waiting = ?
+      WHERE room = ? AND session_id = ? AND left_at IS NULL`)
+      .run(now, w, now, w, room, id);
+    if (!result.changes) throw new ChatError(404, '활성 세션이 없습니다');
+    return sessionView(sessionRow.get(room, id));
+  }
+
+  // 에이전트가 직접 선언: activity = 'working' | 'blocked' | null(해제). 선언은 wait 상태보다 우선하고 자동으로 풀리지 않는다
+  function setSessionActivity(room, id, { activity = null, note = null } = {}) {
+    requireRoom(room);
+    requireSessionId(id);
+    if (activity !== null && !ACTIVITIES.has(activity)) {
+      throw new ChatError(400, 'activity 는 working · blocked · null 이어야 합니다');
+    }
+    const text = noteText(note);
+    const now = new Date().toISOString();
+    const result = db.prepare(`UPDATE session_rooms SET activity = ?, activity_note = ?, activity_at = ?, last_seen_at = ?
+      WHERE room = ? AND session_id = ? AND left_at IS NULL`)
+      .run(activity, activity === null ? null : text, activity === null ? null : now, now, room, id);
     if (!result.changes) throw new ChatError(404, '활성 세션이 없습니다');
     return sessionView(sessionRow.get(room, id));
   }
 
   function leaveSession(room, id) {
     requireRoom(room);
-    if (typeof id !== 'string' || !SESSION_ID_RE.test(id)) throw new ChatError(400, '세션 ID가 올바르지 않습니다');
+    requireSessionId(id);
     const now = new Date().toISOString();
-    const result = db.prepare('UPDATE session_rooms SET left_at = ?, last_seen_at = ? WHERE room = ? AND session_id = ?')
+    const result = db.prepare(`UPDATE session_rooms SET left_at = ?, last_seen_at = ?,
+      activity = NULL, activity_note = NULL, activity_at = NULL WHERE room = ? AND session_id = ?`)
       .run(now, now, room, id);
     if (!result.changes) throw new ChatError(404, '세션이 없습니다');
     return sessionView(sessionRow.get(room, id));
@@ -289,8 +363,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
 
   function listSessions(room) {
     requireRoom(room);
-    return db.prepare(`SELECT s.id,s.model,s.session_name,s.from_name,
-      sr.joined_at,sr.last_seen_at,sr.left_at FROM sessions s
+    return db.prepare(`SELECT ${SESSION_COLS} FROM sessions s
       JOIN session_rooms sr ON sr.session_id = s.id
       WHERE sr.room = ? ORDER BY sr.last_seen_at DESC`).all(room).map(sessionView);
   }
@@ -299,7 +372,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     requireRoom(room);
     let sender = from;
     if (sessionId !== null) {
-      if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) throw new ChatError(400, '세션 ID가 올바르지 않습니다');
+      requireSessionId(sessionId);
       const session = sessionRow.get(room, sessionId);
       if (!session || session.left_at !== null) throw new ChatError(404, '활성 세션이 없습니다');
       sender = session.from_name;
@@ -325,7 +398,18 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
       db.prepare('INSERT INTO messages(id,room,from_name,at,text,reply_to,session_id) VALUES (?,?,?,?,?,?,?)')
         .run(id, room, sender.trim(), at, body, replyTo, sessionId);
       if (sessionId !== null) {
-        db.prepare('UPDATE session_rooms SET last_seen_at = ? WHERE room = ? AND session_id = ?').run(at, room, sessionId);
+        // "확인 대기:" 글이면 확인 대기로, 아니면 확인 대기만 해제한다(선언한 작업 중은 그대로)
+        const ask = ASK_RE.exec(body);
+        if (ask) {
+          db.prepare(`UPDATE session_rooms SET last_seen_at = ?, activity = 'blocked', activity_note = ?, activity_at = ?
+            WHERE room = ? AND session_id = ?`).run(at, noteText(ask[2]), at, room, sessionId);
+        } else {
+          db.prepare(`UPDATE session_rooms SET last_seen_at = ?,
+            activity_note = CASE WHEN activity = 'blocked' THEN NULL ELSE activity_note END,
+            activity_at = CASE WHEN activity = 'blocked' THEN NULL ELSE activity_at END,
+            activity = CASE WHEN activity = 'blocked' THEN NULL ELSE activity END
+            WHERE room = ? AND session_id = ?`).run(at, room, sessionId);
+        }
       }
       const attach = db.prepare('UPDATE attachments SET message_id = ? WHERE id = ? AND room = ? AND message_id IS NULL');
       for (const attachmentId of attachmentIds) {
@@ -368,6 +452,6 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
   return {
     dbPath, migration, listRooms, createRoom, deleteRoom, readMessages, getMessage, postMessage,
     addAttachment, readAttachment, listParticipants,
-    joinSession, heartbeatSession, leaveSession, listSessions, close: () => db.close(),
+    joinSession, heartbeatSession, setSessionActivity, leaveSession, listSessions, close: () => db.close(),
   };
 }

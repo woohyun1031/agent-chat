@@ -55,6 +55,13 @@ async function fixture(t) {
       if (segments.length === 6 && req.method === 'POST') {
         const session = sessions.get(segments[4]);
         if (!session) return reply(404, { error: '세션이 없습니다' });
+        const body = await readJson();
+        if (segments[5] === 'status') {
+          session.status = body.activity ?? 'waiting';
+          session.note = body.activity ? body.note ?? null : null;
+          return reply(200, session);
+        }
+        if (segments[5] === 'heartbeat') (session.waitingLog ??= []).push(body.waiting);
         session.online = segments[5] === 'heartbeat';
         return reply(200, session);
       }
@@ -179,6 +186,36 @@ test('같은 화면 이름의 두 세션은 서로의 글을 받고 퇴장 상�
   assert.match(await run(url, 'show', '--room', 'demo', '--id', replyId), new RegExp(`↳ ${messageId}`));
   await run(url, 'leave', '--room', 'demo', '--session-id', firstId);
   assert.match(await run(url, 'who', '--room', 'demo'), /Codex-120\t오프라인/);
+});
+
+test('wait 는 기다리는 동안 waiting:true, 메시지를 받고 끝날 때 waiting:false 를 보내고 TIMEOUT 때는 보내지 않는다', async (t) => {
+  const { url, sessions } = await fixture(t);
+  const a = (await run(url, 'join', '--room', 'demo', '--model', 'Opus55', '--session', 'a')).match(/SESSION (\S+)/)[1];
+  const b = (await run(url, 'join', '--room', 'demo', '--model', 'Opus55', '--session', 'b')).match(/SESSION (\S+)/)[1];
+  await run(url, 'post', '--room', 'demo', '--session-id', a, '--text', '@Opus55-b 일');
+  const woke = await run(url, 'wait', '--room', 'demo', '--me', 'Opus55-b', '--session-id', b,
+    '--since', 'NONE', '--mentions', '--timeout', '0.02', '--settle', '0');
+  assert.match(woke, /@Opus55-b 일/);
+  assert.deepEqual(sessions.get(b).waitingLog, [true, false]);
+  const cursor = woke.match(/CURSOR (\S+)/)[1];
+  const idle = await run(url, 'wait', '--room', 'demo', '--me', 'Opus55-b', '--session-id', b,
+    '--since', cursor, '--timeout', '0.003', '--interval', '0.05', '--settle', '0');
+  assert.match(idle, /TIMEOUT/);
+  assert.deepEqual(sessions.get(b).waitingLog, [true, false, true]);
+});
+
+test('status 는 선언을 보내고 who 에 상태와 임무를 보여 준다', async (t) => {
+  const { url } = await fixture(t);
+  const id = (await run(url, 'join', '--room', 'demo', '--model', 'Opus55', '--session', 'st')).match(/SESSION (\S+)/)[1];
+  assert.match(await run(url, 'status', '--room', 'demo', '--session-id', id, '--working', 'app.js 수정'),
+    /^STATUS working app\.js 수정\n$/);
+  assert.match(await run(url, 'who', '--room', 'demo'), new RegExp(`Opus55-st\\t작업 중\\t${id}\\tapp\\.js 수정`));
+  assert.match(await run(url, 'status', '--room', 'demo', '--session-id', id, '--blocked', '커밋'), /^STATUS blocked 커밋\n$/);
+  assert.match(await run(url, 'who', '--room', 'demo'), /Opus55-st\t확인 대기\t/);
+  assert.match(await run(url, 'status', '--room', 'demo', '--session-id', id, '--idle'), /^STATUS waiting\n$/);
+  for (const bad of [[], ['--working', 'a', '--idle'], ['--idle', '값']]) {
+    await assert.rejects(run(url, 'status', '--room', 'demo', '--session-id', id, ...bad), (err) => err.code === 2);
+  }
 });
 
 test('서버가 꺼져 있으면 실행 방법을 안내한다', async () => {

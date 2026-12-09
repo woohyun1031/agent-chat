@@ -270,10 +270,13 @@ async function handle(req, res) {
       return send(res, 200, await storeFn('getMessage')(room, id));
     }
 
-    // 에이전트 세션: 참여 · 확인 신호 · 나가기 · 목록
-    //   GET  /api/rooms/:room/sessions                 → { sessions: [{ id, from, model, sessionName, joinedAt, lastSeenAt, online }] }
+    // 에이전트 세션: 참여 · 확인 신호 · 상태 선언 · 나가기 · 목록
+    //   GET  /api/rooms/:room/sessions                 → { sessions: [{ id, from, model, sessionName, joinedAt, lastSeenAt,
+    //                                                       online, status, note, activityAt }] }
+    //        status = waiting(대기 중) · working(작업 중) · blocked(확인 대기) · offline(나감), online = status !== offline
     //   POST /api/rooms/:room/sessions                 { model, sessionName, sessionId? } → 201 세션
-    //   POST /api/rooms/:room/sessions/:id/heartbeat   → 세션
+    //   POST /api/rooms/:room/sessions/:id/heartbeat   { waiting?: true|false } → 세션 (waiting 생략 = 옛 CLI)
+    //   POST /api/rooms/:room/sessions/:id/status      { activity: 'working'|'blocked'|null, note?: 문자열(40자) } → 세션
     //   POST /api/rooms/:room/sessions/:id/leave       → 세션
     if (parts[3] === 'sessions') {
       if (parts.length === 4 && req.method === 'GET') {
@@ -283,11 +286,23 @@ async function handle(req, res) {
         const s = sessionBody(await readJson(req));
         return send(res, 201, await storeFn('joinSession')(room, s));
       }
-      if (parts.length === 6 && req.method === 'POST' && (parts[5] === 'heartbeat' || parts[5] === 'leave')) {
-        await readJson(req); // 본문은 비워도 되지만, 다른 사이트의 단순 폼 전송을 막으려고 JSON 형식은 요구한다
+      if (parts.length === 6 && req.method === 'POST' && ['heartbeat', 'leave', 'status'].includes(parts[5])) {
+        const body = await readJson(req); // 본문은 비워도 되지만, 다른 사이트의 단순 폼 전송을 막으려고 JSON 형식은 요구한다
         const id = sessionParam(decode(parts[4]));
-        const fn = parts[5] === 'heartbeat' ? 'heartbeatSession' : 'leaveSession';
-        return send(res, 200, await storeFn(fn)(room, id));
+        if (parts[5] === 'leave') return send(res, 200, await storeFn('leaveSession')(room, id));
+        if (parts[5] === 'heartbeat') {
+          if (body.waiting !== undefined && typeof body.waiting !== 'boolean') {
+            throw new ChatError(400, 'waiting 은 true · false 여야 합니다');
+          }
+          const opts = body.waiting === undefined ? {} : { waiting: body.waiting };
+          return send(res, 200, await storeFn('heartbeatSession')(room, id, opts));
+        }
+        const activity = body.activity ?? null;
+        if (activity !== null && activity !== 'working' && activity !== 'blocked') {
+          throw new ChatError(400, 'activity 는 working · blocked · null 이어야 합니다');
+        }
+        if (body.note != null && typeof body.note !== 'string') throw new ChatError(400, 'note 는 문자열이어야 합니다');
+        return send(res, 200, await storeFn('setSessionActivity')(room, id, { activity, note: body.note ?? null }));
       }
     }
 

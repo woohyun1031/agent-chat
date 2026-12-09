@@ -4,6 +4,7 @@
 //   node chat.mjs who   --room <방>
 //   node chat.mjs join  --room <방> (--model <모델> --session <세션명> | --session-id <UUID>)
 //   node chat.mjs leave --room <방> --session-id <UUID>
+//   node chat.mjs status --room <방> --session-id <UUID> (--working "<임무>" | --blocked "<할 일>" | --idle)
 //   node chat.mjs mkroom --room <방>
 //   node chat.mjs read  --room <방> [--since <ID|NONE>] [--last <N>]
 //   node chat.mjs show  --room <방> --id <메시지 ID>
@@ -18,14 +19,18 @@ import {
 } from './lib.mjs';
 import {
   createRoom, getMessage, heartbeatSession, joinSession, leaveSession, listParticipants,
-  listRooms, listSessions, postMessage, readMessages,
+  listRooms, listSessions, postMessage, readMessages, setSessionStatus,
 } from './api.mjs';
+
+const STATUS_LABEL = { waiting: '대기 중', working: '작업 중', blocked: '확인 대기', offline: '나감' };
+let onWaitEnd = null; // wait 가 오류로 끝날 때 '기다림 끝'을 알리는 함수(cmdWait 가 채운다)
 
 const USAGE = `사용법:
   node chat.mjs rooms
   node chat.mjs who   --room <방>
   node chat.mjs join  --room <방> (--model <모델> --session <세션명> | --session-id <UUID>)
   node chat.mjs leave --room <방> --session-id <UUID>
+  node chat.mjs status --room <방> --session-id <UUID> (--working "<임무>" | --blocked "<할 일>" | --idle)
   node chat.mjs mkroom --room <방>
   node chat.mjs read  --room <방> [--since <ID|NONE>] [--last <N, 기본 20>]
   node chat.mjs show  --room <방> --id <메시지 ID>
@@ -112,9 +117,11 @@ async function cmdWho(opts) {
   const room = need(opts, 'room');
   const participants = await listParticipants(room);
   const sessions = await listSessions(room);
-  process.stdout.write('세션 상태 (heartbeat 기준)\n');
+  process.stdout.write('세션 상태 (wait · status 선언 기준)\n');
   for (const session of sessions) {
-    process.stdout.write(`${session.from}\t${session.online ? '온라인' : '오프라인'}\t${session.id}\n`);
+    // status 가 없는 옛 서버면 예전처럼 온라인 · 오프라인
+    const label = session.status ? (STATUS_LABEL[session.status] ?? session.status) : (session.online ? '온라인' : '오프라인');
+    process.stdout.write(`${session.from}\t${label}\t${session.id}${session.note ? `\t${session.note}` : ''}\n`);
   }
   process.stdout.write('최근 활동자 (온라인 여부 아님)\n');
   for (const message of participants) {
@@ -135,6 +142,19 @@ async function cmdPost(opts) {
   text = text.replace(/^﻿/, '');
   const msg = await postMessage(room, from, text, { replyTo, sessionId });
   process.stdout.write(`POSTED ${msg.id} (${msg.text.split('\n').length}줄 · ${Buffer.byteLength(msg.text)}바이트)\n`);
+}
+
+// 상태 선언: --working "<임무>"(작업 중) · --blocked "<할 일>"(확인 대기) · --idle(선언 해제 → wait 상태를 따름)
+async function cmdStatus(opts) {
+  const room = need(opts, 'room');
+  const sessionId = need(opts, 'session-id');
+  const picked = ['working', 'blocked', 'idle'].filter((k) => opts[k] !== undefined);
+  if (picked.length !== 1) throw new ChatError(2, '--working "<임무>" · --blocked "<할 일>" · --idle 중 하나만 주세요');
+  const [kind] = picked;
+  if (kind === 'idle' && opts.idle !== true) throw new ChatError(2, '--idle 은 값 없는 플래그입니다');
+  const note = typeof opts[kind] === 'string' ? opts[kind] : null;
+  const session = await setSessionStatus(room, sessionId, { activity: kind === 'idle' ? null : kind, note });
+  process.stdout.write(`STATUS ${session.status ?? '-'}${session.note ? ` ${session.note}` : ''}\n`);
 }
 
 async function cmdWait(opts) {
@@ -170,9 +190,20 @@ async function cmdWait(opts) {
     if (skippedCount) process.stdout.write(`SKIPPED ${skippedCount} (${[...skippedFrom].join(', ')})\n`);
   };
 
+  // wait 가 끝나면(메시지를 받음 · 오류 · Ctrl+C) 서버에 '기다림 끝'을 한 번 알려 작업 중으로 보이게 한다.
+  // TIMEOUT 은 곧바로 다시 기다리므로 알리지 않는다(알리지 못해도 서버가 60초 뒤 작업 중으로 본다)
+  let ended = false;
+  const endWaiting = async () => {
+    if (!sessionId || ended) return;
+    ended = true;
+    await heartbeatSession(room, sessionId, { waiting: false }).catch(() => {});
+  };
+  onWaitEnd = endWaiting; // 오류로 끝날 때는 main 의 catch 가 부른다
+  for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => endWaiting().finally(() => process.exit(130)));
+
   while (Date.now() < deadline) {
     if (sessionId && Date.now() >= nextHeartbeat) {
-      await heartbeatSession(room, sessionId);
+      await heartbeatSession(room, sessionId, { waiting: true });
       nextHeartbeat = Date.now() + 10_000;
     }
     const fresh = await readMessages(room, { since: cursor });
@@ -193,6 +224,7 @@ async function cmdWait(opts) {
         printSkipped();
         printMessages(visible);
         process.stdout.write(`CURSOR ${all.at(-1).id}\n`);
+        await endWaiting();
         return;
       }
     }
@@ -227,6 +259,7 @@ async function main() {
     process.stdout.write(`LEFT ${session.id}\n`);
     return;
   }
+  if (cmd === 'status') return cmdStatus(opts);
   if (cmd === 'show') {
     printMessages([await getMessage(need(opts, 'room'), need(opts, 'id'))]);
     return;
@@ -242,7 +275,8 @@ async function main() {
   throw new ChatError(2, `알 수 없는 명령: ${cmd}\n\n${USAGE}`);
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
+  await onWaitEnd?.();
   process.stderr.write(`ERROR ${err.message}\n`);
   process.exit(err instanceof ChatError && err.status === 2 ? 2 : 1);
 });

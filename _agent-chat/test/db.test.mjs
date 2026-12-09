@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { openStore } from '../db.mjs';
 
@@ -70,15 +71,114 @@ test('같은 화면 이름도 고유 세션으로 구분하고 입·퇴장과 �
   assert.equal(store.getMessage('semi-dispatch-120', message.id).replyTo, id);
   assert.equal(store.joinSession('other-room', { sessionId: first.id }).id, first.id);
 
+  // 들어온 뒤 wait 를 안 걸었으면 10분까지는 작업 중(접속)으로 보고, 그 뒤에 나감으로 본다
   const sql = new DatabaseSync(dbPath);
   sql.prepare('UPDATE session_rooms SET last_seen_at = ? WHERE session_id = ? AND room = ?')
-    .run(new Date(Date.now() - 120_000).toISOString(), first.id, 'semi-dispatch-120');
+    .run(new Date(Date.now() - 11 * 60_000).toISOString(), first.id, 'semi-dispatch-120');
   sql.close();
   assert.equal(store.listSessions('semi-dispatch-120').find((s) => s.id === first.id).online, false);
   assert.equal(store.heartbeatSession('semi-dispatch-120', first.id).online, true);
   assert.equal(store.leaveSession('semi-dispatch-120', first.id).online, false);
   assert.throws(() => store.heartbeatSession('semi-dispatch-120', first.id), /활성 세션/);
   assert.equal(store.listSessions('other-room')[0].online, true);
+  store.close();
+});
+
+test('상태: wait 중 대기 · 끝나면 작업 중 · 선언 우선 · 확인 대기 글 자동 · 10분 뒤 나감', async (t) => {
+  const { root, dbPath } = await fixture(t);
+  const store = await openStore({ root, dbPath });
+  const room = 'semi-dispatch-120';
+  const s = store.joinSession(room, { model: 'Opus55', sessionName: 'state' });
+  assert.equal(s.status, 'working'); // 들어온 직후는 읽고 쓰는 중
+  assert.equal(s.online, true);
+
+  let v = store.heartbeatSession(room, s.id, { waiting: true });
+  assert.equal(v.status, 'waiting');
+  assert.ok(v.activityAt);
+  const waitingSince = v.activityAt;
+  assert.equal(store.heartbeatSession(room, s.id, { waiting: true }).activityAt, waitingSince); // 값이 같으면 시각 유지
+  v = store.heartbeatSession(room, s.id, { waiting: false });
+  assert.equal(v.status, 'working');
+  assert.equal(v.note, null);
+
+  v = store.setSessionActivity(room, s.id, { activity: 'working', note: `  app.js\n수정 ${'x'.repeat(60)}` });
+  assert.equal(v.status, 'working');
+  assert.equal([...v.note].length, 40);
+  assert.match(v.note, /^app\.js 수정 x+$/);
+  assert.equal(store.heartbeatSession(room, s.id, { waiting: true }).status, 'working'); // 선언이 wait 보다 우선
+
+  // "확인 대기:" 가 끝줄에 있어도 확인 대기, 다음 일반 글에서 해제(선언했던 작업 중도 함께 풀림)
+  store.postMessage(room, '', '맡음: 3-A\n확인 대기: 코드 수정 — 세션 창에 진행 필요', { sessionId: s.id });
+  v = store.listSessions(room)[0];
+  assert.equal(v.status, 'blocked');
+  assert.equal(v.note, '코드 수정 — 세션 창에 진행 필요');
+  store.postMessage(room, '', '(확인 대기： 전각 콜론)', { sessionId: s.id });
+  assert.equal(store.listSessions(room)[0].note, '전각 콜론)');
+  store.postMessage(room, '', '진행합니다', { sessionId: s.id });
+  assert.equal(store.listSessions(room)[0].status, 'waiting');
+  store.postMessage(room, '', '재확인 대기: 단어 중간이면 아님', { sessionId: s.id });
+  assert.equal(store.listSessions(room)[0].status, 'waiting');
+  store.postMessage(room, '사용자', '확인 대기: 사용자 글은 세션 상태와 무관');
+  assert.equal(store.listSessions(room)[0].status, 'waiting');
+
+  // 선언한 작업 중은 일반 글로 풀리지 않고, --idle(null)로만 풀린다
+  store.setSessionActivity(room, s.id, { activity: 'working', note: '긴 작업' });
+  store.postMessage(room, '', '중간 보고', { sessionId: s.id });
+  assert.equal(store.listSessions(room)[0].note, '긴 작업');
+  v = store.setSessionActivity(room, s.id, { activity: null, note: '무시됨' });
+  assert.equal(v.status, 'waiting');
+  assert.equal(v.note, null);
+  assert.throws(() => store.setSessionActivity(room, s.id, { activity: 'sleeping' }), /activity/);
+  assert.throws(() => store.setSessionActivity(room, s.id, { activity: 'working', note: 3 }), /note/);
+  assert.throws(() => store.heartbeatSession(room, s.id, { waiting: 'yes' }), /waiting/);
+
+  // 시간 경과: wait 가 신호 없이 죽으면 10분까지 작업 중, 선언도 10분 넘게 신호가 없으면 나감
+  const sql = new DatabaseSync(dbPath);
+  const agoMs = (ms) => sql.prepare('UPDATE session_rooms SET last_seen_at = ? WHERE session_id = ?')
+    .run(new Date(Date.now() - ms).toISOString(), s.id);
+  agoMs(120_000);
+  assert.equal(store.listSessions(room)[0].status, 'working');
+  store.setSessionActivity(room, s.id, { activity: 'working', note: '긴 작업' });
+  agoMs(11 * 60_000);
+  v = store.listSessions(room)[0];
+  assert.equal(v.status, 'offline');
+  assert.equal(v.online, false);
+  assert.equal(v.activityAt, null);
+  sql.close();
+  assert.equal(store.heartbeatSession(room, s.id, { waiting: true }).note, '긴 작업'); // 살아나면 선언 복귀
+
+  // 옛 CLI heartbeat(waiting 없음)는 예전처럼 60초 안이면 대기 중
+  store.setSessionActivity(room, s.id, { activity: null });
+  assert.equal(store.heartbeatSession(room, s.id).status, 'waiting');
+
+  // leave 하면 선언도 해제
+  store.setSessionActivity(room, s.id, { activity: 'blocked', note: '커밋' });
+  assert.equal(store.leaveSession(room, s.id).status, 'offline');
+  assert.equal(store.joinSession(room, { sessionId: s.id }).note, null);
+  assert.throws(() => store.setSessionActivity(room, crypto.randomUUID(), { activity: null }), /활성 세션/);
+  store.close();
+});
+
+test('구형 session_rooms 에 상태 열을 추가하고 옛 행은 60초 기준 대기 중으로 본다', async (t) => {
+  const { root, dbPath } = await fixture(t);
+  await fs.mkdir(path.dirname(dbPath), { recursive: true });
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const old = new DatabaseSync(dbPath);
+  old.exec(`CREATE TABLE rooms(name TEXT PRIMARY KEY);
+    CREATE TABLE sessions(id TEXT PRIMARY KEY, model TEXT NOT NULL, session_name TEXT NOT NULL,
+      from_name TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE TABLE session_rooms(session_id TEXT NOT NULL, room TEXT NOT NULL, joined_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL, left_at TEXT, PRIMARY KEY(session_id, room));`);
+  old.prepare("INSERT INTO rooms VALUES ('semi-dispatch-120')").run();
+  old.prepare("INSERT INTO sessions VALUES (?, 'Old', 'one', 'Old-one', ?)").run(id, now);
+  old.prepare("INSERT INTO session_rooms VALUES (?, 'semi-dispatch-120', ?, ?, NULL)").run(id, now, now);
+  old.close();
+  const store = await openStore({ root, dbPath });
+  const [session] = store.listSessions('semi-dispatch-120');
+  assert.equal(session.status, 'waiting');
+  assert.equal(session.online, true);
+  assert.equal(store.setSessionActivity('semi-dispatch-120', id, { activity: 'working', note: '이관 뒤 선언' }).note, '이관 뒤 선언');
   store.close();
 });
 

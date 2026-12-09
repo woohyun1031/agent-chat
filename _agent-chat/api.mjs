@@ -58,8 +58,18 @@ export async function joinSession(room, { model, sessionName, sessionId = null }
   });
 }
 
-export async function heartbeatSession(room, id) {
-  return request(`${roomRoute(room)}/sessions/${encodeURIComponent(id)}/heartbeat`, { method: 'POST', body: {} });
+// waiting: true(wait 가 도는 중) · false(wait 가 끝남) · 생략
+export async function heartbeatSession(room, id, { waiting } = {}) {
+  return request(`${roomRoute(room)}/sessions/${encodeURIComponent(id)}/heartbeat`, {
+    method: 'POST', body: waiting === undefined ? {} : { waiting },
+  });
+}
+
+// activity: 'working' | 'blocked' | null(해제)
+export async function setSessionStatus(room, id, { activity = null, note = null } = {}) {
+  return request(`${roomRoute(room)}/sessions/${encodeURIComponent(id)}/status`, {
+    method: 'POST', body: { activity, note },
+  });
 }
 
 export async function leaveSession(room, id) {
