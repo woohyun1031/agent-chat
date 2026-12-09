@@ -31,6 +31,7 @@ const els = {
   replyTarget: $('#reply-chip .reply-target'),
   replyCancel: $('#reply-chip .reply-cancel'),
   pop: $('#mention-pop'),
+  asks: $('#asks'),
 };
 
 const LS_ME = 'agent-chat:me';
@@ -38,6 +39,7 @@ const LS_SEEN = 'agent-chat:seen';
 const LS_SEEN_COUNT = 'agent-chat:seen-count';
 const LS_DRAFT = 'agent-chat:draft';
 const LS_NOTIFY = 'agent-chat:notify';
+const LS_ASK_DONE = 'agent-chat:ask-done';
 // 화면에 그림으로 보여 줄 첨부(서버도 이 형식만 inline 으로 준다)
 const INLINE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
@@ -72,6 +74,9 @@ const state = {
   seen: readLs(LS_SEEN),
   seenCount: readLs(LS_SEEN_COUNT),
   drafts: readLs(LS_DRAFT),
+  asks: new Map(), // 확인 요청 카드: "방\n보낸이" → { id, room, from, at, text }(방 · 에이전트마다 가장 최근 것 하나)
+  askDone: readLs(LS_ASK_DONE), // [확인] 을 누른 요청 메시지 ID → 1
+  askScan: {}, // 방 → 확인 요청을 훑어본 마지막 메시지 ID(지금 보는 방이 아닌 방)
 };
 
 /* ---------- 공통 ---------- */
@@ -392,6 +397,7 @@ function place(m, { fresh = false } = {}) {
   state.byId.set(m.id, m);
   appendRow(m);
   if (isHit(m)) state.hitIds.push(m.id);
+  noteAsk(state.room, m, fresh);
   if (fresh && m.from !== me()) {
     if (document.hidden) state.unread++;
     if (isHit(m)) notify(m);
@@ -582,6 +588,7 @@ let pollTimer = 0;
 function tick() {
   clearTimeout(pollTimer);
   if (!inflight) poll();
+  refreshAskTimes();
   pollTimer = setTimeout(tick, document.hidden ? 10_000 : 2_000);
 }
 
@@ -691,6 +698,7 @@ function renderRooms() {
 async function loadRooms() {
   try {
     state.rooms = (await api('/api/rooms')).rooms;
+    scanOtherRooms();
     if (state.room && !document.hidden) markSeen(state.room, state.seen[state.room]);
     renderRooms();
   } catch (e) {
@@ -930,6 +938,142 @@ els.hits.addEventListener('click', () => {
   state.hitCursor = (state.hitCursor + 1) % state.hitIds.length;
   goToMessage(state.hitIds[state.hitCursor]);
 });
+
+
+/* ---------- 오른쪽 아래: 확인 요청 ---------- */
+// 에이전트가 「확인 대기: <할 일> — <이름> 세션 창에 '진행' 필요」(AGENTS.md 4절) 를 쓰면 오른쪽 아래에 카드로 쌓인다.
+// 사용자가 [확인] 을 누를 때까지 남고(새로고침해도), 같은 방의 같은 에이전트가 다시 쓰면 카드 하나로 갱신된다.
+// 실제 승인은 그 에이전트의 세션 창에서 한다 — 카드는 놓치지 않게 알리는 용도다. 지금 보는 방이 아닌 방의 요청도 보인다.
+const ASK_RE = /(^|[\s(\[·—.-])확인\s*대기\s*[:：]\s*(.+)/mu;
+const ASK_MAX_AGE = 24 * 3600_000; // 이보다 오래된 요청은 띄우지 않는다(지난 세션의 흔적)
+
+function askOf(room, m) {
+  if (!m.text || m.from === '사용자' || m.from === me()) return null;
+  if (Date.now() - Date.parse(m.at) > ASK_MAX_AGE) return null;
+  const hit = ASK_RE.exec(m.text);
+  if (!hit) return null;
+  const text = hit[2].trim();
+  return { id: m.id, room, from: m.from, at: m.at, text: text.length > 200 ? `${text.slice(0, 200)}…` : text };
+}
+
+// 메시지 하나를 보고 카드를 넣거나 갱신한다. fresh 는 폴링으로 막 도착한 것(알림을 띄운다)
+function noteAsk(room, m, fresh = false) {
+  const a = askOf(room, m);
+  if (!a) return;
+  const key = `${room}\n${a.from}`;
+  const cur = state.asks.get(key);
+  if (cur && cur.id > a.id) return; // 더 새 요청이 이미 있다
+  if (state.askDone[a.id]) {
+    if (cur) state.asks.delete(key); // 더 새 요청을 확인했으면 앞선 것도 끝난 것이다
+  } else {
+    state.asks.set(key, a);
+    if (fresh) notifyAsk(a);
+  }
+  renderAsks();
+}
+
+function dismissAsk(ids) {
+  for (const id of ids) state.askDone[id] = 1;
+  for (const [key, a] of state.asks) if (state.askDone[a.id]) state.asks.delete(key);
+  for (const id of Object.keys(state.askDone)) if (Date.now() - idToDate(id) > 7 * 86400_000) delete state.askDone[id]; // 오래된 기록은 지운다
+  try {
+    localStorage.setItem(LS_ASK_DONE, JSON.stringify(state.askDone));
+  } catch {
+    /* 저장 못 해도 이 화면에서는 지워진다 */
+  }
+  renderAsks();
+}
+
+// 지금 보는 방이 아닌 방의 새 메시지에서도 찾는다(방 목록을 가져올 때, 마지막 메시지가 바뀐 방만)
+async function scanOtherRooms() {
+  const names = new Set(state.rooms.map((r) => r.name));
+  for (const [key, a] of state.asks) if (!names.has(a.room)) state.asks.delete(key); // 삭제된 방
+  const jobs = [];
+  for (const r of state.rooms) {
+    if (!r.lastId) continue;
+    const prev = state.askScan[r.name];
+    if (r.name === state.room || prev === r.lastId) {
+      state.askScan[r.name] = r.lastId; // 지금 방은 place() 가 본다
+      continue;
+    }
+    const q = prev ? `since=${enc(prev)}` : 'last=50';
+    jobs.push(
+      api(`/api/rooms/${enc(r.name)}/messages?${q}`)
+        .then(({ messages }) => {
+          state.askScan[r.name] = r.lastId;
+          for (const m of messages) noteAsk(r.name, m, Boolean(prev));
+        })
+        .catch(() => {}),
+    );
+  }
+  await Promise.all(jobs);
+  renderAsks();
+}
+
+function notifyAsk(a) {
+  if (!notifyOn() || (!document.hidden && document.hasFocus())) return;
+  const n = new Notification(`확인 요청 · ${a.from} → ${a.room}`, { body: a.text.slice(0, 140), tag: a.id });
+  n.onclick = () => {
+    window.focus();
+    openLink(a.room, a.id);
+    n.close();
+  };
+}
+
+// 카드가 입력창(보내기 버튼)을 가리지 않게 입력창 높이만큼 위에 띄운다(첨부 · 답글 칩으로 높이가 바뀐다)
+new ResizeObserver(() => document.documentElement.style.setProperty('--composer-h', `${els.form.offsetHeight}px`)).observe(els.form);
+
+let asksDrawn = ''; // 그려 둔 카드 ID 목록 — 같으면 다시 그리지 않는다(등장 효과 · 초점을 지킨다)
+function renderAsks() {
+  const list = [...state.asks.values()].sort((a, b) => (a.id < b.id ? -1 : 1));
+  const sig = list.map((a) => a.id).join('\n');
+  if (sig === asksDrawn) return;
+  asksDrawn = sig;
+  els.asks.hidden = !list.length;
+  if (!list.length) {
+    els.asks.replaceChildren();
+    return;
+  }
+  const head = el('div', 'asks-head');
+  head.append(el('span', null, `확인 요청 ${list.length} · 승인은 그 에이전트의 세션 창에서`));
+  if (list.length > 1) {
+    const all = el('button', null, '모두 확인');
+    all.type = 'button';
+    all.addEventListener('click', () => dismissAsk(list.map((a) => a.id)));
+    head.append(all);
+  }
+  els.asks.replaceChildren(
+    head,
+    ...list.map((a) => {
+      const card = el('article', 'ask');
+      card.dataset.id = a.id;
+      const h = el('div', 'ask-head');
+      const t = el('time', null, ago(a.at));
+      t.dateTime = a.at;
+      t.title = new Date(a.at).toLocaleString('ko-KR');
+      h.append(avatar(a.from, 'sm'), el('span', 'ask-from', a.from), el('span', 'ask-room', `#${a.room}`), t);
+      const actions = el('div', 'ask-actions');
+      const go = el('button', 'ghost', '메시지로');
+      go.type = 'button';
+      go.addEventListener('click', () => openLink(a.room, a.id));
+      const ok = el('button', 'ask-ok', '확인');
+      ok.type = 'button';
+      ok.title = '카드를 지웁니다. 실제 승인은 그 에이전트의 세션 창에서 합니다';
+      ok.addEventListener('click', () => dismissAsk([a.id]));
+      actions.append(go, ok);
+      card.append(h, el('div', 'ask-text', a.text), actions);
+      return card;
+    }),
+  );
+}
+
+// 카드의 "n분 전" 만 갱신한다(폴링 때마다)
+function refreshAskTimes() {
+  for (const a of state.asks.values()) {
+    const t = els.asks.querySelector(`.ask[data-id="${CSS.escape(a.id)}"] time`);
+    if (t) t.textContent = ago(a.at);
+  }
+}
 
 /* ---------- 답글 · 링크 복사 ---------- */
 function setReply(id) {
