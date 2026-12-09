@@ -29,6 +29,8 @@ const els = {
   panelClose: $('#panel-close'),
   docList: $('#doc-list'),
   attList: $('#att-list'),
+  pinList: $('#pin-list'),
+  taskList: $('#task-list'),
   form: $('#composer'),
   textarea: $('#composer textarea'),
   fileInput: $('#composer input[type=file]'),
@@ -101,6 +103,10 @@ const state = {
   replyTo: null, // 답글을 달 메시지 ID
   kbSel: null, // 키보드(J/K)로 고른 메시지 ID
   paused: null, // 방 멈춤 { at, messageId } — 사용자가 '그만' 을 쓰면 서버가 에이전트 글을 받지 않는다
+  pins: undefined, // 고정 목록. undefined = 아직 못 받음, null = 서버가 고정 기능을 갖추기 전(404)
+  tasks: undefined, // 임무 보드(위와 같음)
+  extrasFailed: new Set(), // 마지막 조회가 실패한(500 · 연결) 항목 — 'pins' · 'tasks'
+  summaries: [], // 기록 압축 요약 { no, uptoId, file }
   panelOpen: false,
   seen: readLs(LS_SEEN),
   seenCount: readLs(LS_SEEN_COUNT),
@@ -648,7 +654,7 @@ function quoteEl(m) {
 /** 메시지 한 줄. 같은 사람이 5분 안에 이어 쓴 것은 이름 · 아바타 없이 붙인다(cont). 답글은 늘 머리를 단다 */
 function buildRow(m, prev) {
   const d = new Date(m.at);
-  const cont = !m.replyTo && prev && prev.from === m.from && sameDay(prev, m) && d - new Date(prev.at) < 5 * 60_000;
+  const cont = !m.replyTo && !m.pinned && prev && prev.from === m.from && sameDay(prev, m) && d - new Date(prev.at) < 5 * 60_000;
   const row = el('article', 'row');
   row.dataset.id = m.id;
   if (cont) row.classList.add('cont');
@@ -673,6 +679,7 @@ function buildRow(m, prev) {
     t.dateTime = m.at;
     t.title = d.toLocaleString('ko-KR');
     head.append(el('span', 'name', m.from), t);
+    if (m.pinned) head.append(el('span', 'pin-badge', m.pinned));
     body.append(head);
   }
   // 보낸 에이전트가 거둔 글: 지우지 않고 흐리게 · 줄 긋기(맥락-고도화-제안.md 5절 I) + '거둠' 표시
@@ -694,6 +701,12 @@ function buildRow(m, prev) {
   copy.type = 'button';
   copy.addEventListener('click', () => copyLink(m.id));
   actions.append(reply, copy);
+  if (state.pins && !m.retractedAt) {
+    const pin = el('button', null, m.pinned ? '고정 해제' : '고정');
+    pin.type = 'button';
+    pin.addEventListener('click', () => togglePin(m));
+    actions.append(pin);
+  }
   if (m.text) {
     const raw = el('button', null, '원문');
     raw.type = 'button';
@@ -808,6 +821,7 @@ function rebuild({ keepScroll = true } = {}) {
   for (const m of state.messages) state.byId.set(m.id, m); // 앞 메시지를 가리키는 링크 · 인용이 이름을 찾도록 먼저 채운다
   for (const m of state.messages) place(m);
   if (!state.lastMain) showEmpty();
+  renderSummaryLines();
   if (keepScroll && !atBottom) els.messages.scrollTop = top;
   else scrollBottom();
   renderMeta();
@@ -986,6 +1000,132 @@ els.pauseResume.addEventListener('click', async () => {
   }
 });
 
+/* ---------- 고정 · 임무 보드 · 요약(맥락-3단계-계약.md) ---------- */
+async function togglePin(m) {
+  try {
+    const { pin } = await api(`/api/rooms/${enc(state.room)}/messages/${enc(m.id)}/pin`, { method: 'POST', json: { pinned: !m.pinned } });
+    setPinned(m, pin?.kind ?? null);
+    loadRoomExtras();
+  } catch (e) {
+    setStatus(`고정을 바꾸지 못했습니다: ${e.message}`, true);
+  }
+}
+function setPinned(m, kind) {
+  if ((m.pinned || null) === (kind || null)) return;
+  m.pinned = kind || null;
+  rerenderRow(m);
+}
+// 고정 · 임무 · 요약을 한 번에 가져온다. 서버가 아직 모르는 기능(404)이면 null(미지원)로 두고 안내만 하며,
+// 페이지를 다시 열 때까지 그 경로는 부르지 않는다(콘솔에 404 가 쌓이지 않게).
+// 그 밖의 오류(500 · 연결)는 KEEP — 지난 값을 그대로 둔다(일시 장애를 미지원으로 보이지 않게)
+const extrasOff = new Set();
+const KEEP = Symbol('keep');
+function getExtra(base, name) {
+  if (extrasOff.has(name)) return Promise.resolve(null);
+  return api(`${base}/${name}`).catch((e) => {
+    if (e.status !== 404) return KEEP;
+    extrasOff.add(name);
+    return null;
+  });
+}
+// 겹쳐 부르면 마지막 요청의 응답만 반영한다(고정을 바꾼 직후 늦게 끝난 이전 응답이 덮지 않게)
+let extrasSeq = 0;
+async function loadRoomExtras() {
+  if (!state.room) return;
+  const gen = state.gen;
+  const seq = ++extrasSeq;
+  const base = `/api/rooms/${enc(state.room)}`;
+  const [pins, tasks, sums] = await Promise.all(['pins', 'tasks', 'summaries'].map((n) => getExtra(base, n)));
+  if (gen !== state.gen || seq !== extrasSeq) return;
+  const hadPins = !!state.pins;
+  for (const [name, got] of [['pins', pins], ['tasks', tasks]]) {
+    if (got === KEEP) state.extrasFailed.add(name);
+    else {
+      state.extrasFailed.delete(name);
+      state[name] = got?.[name] ?? null;
+    }
+  }
+  if (sums !== KEEP) state.summaries = sums?.summaries ?? [];
+  if (state.pins) {
+    const kinds = new Map(state.pins.map((p) => [p.messageId, p.kind]));
+    for (const m of state.messages) setPinned(m, kinds.get(m.id) ?? null);
+    if (!hadPins) rebuild(); // [고정] 버튼을 처음 붙인다
+  }
+  renderPins();
+  renderTasks();
+  renderSummaryLines();
+}
+// 목록이 없을 때의 안내: 조회 실패 · 아직 못 받음 · 서버 미지원을 구분한다
+function extrasNote(name, label) {
+  if (state.extrasFailed.has(name)) return `${label} 불러오지 못했습니다 — 잠시 뒤 다시 시도합니다`;
+  if (state[name] === undefined) return '불러오는 중…';
+  return `서버가 ${label} 갖추면 표시됩니다`;
+}
+function renderPins() {
+  if (!state.pins) {
+    els.pinList.replaceChildren(el('li', 'muted', extrasNote('pins', '고정 기능을')));
+    return;
+  }
+  const items = state.pins.map((p) => {
+    const li = el('li');
+    const a = el('a');
+    a.href = `#${enc(state.room)}/${p.messageId}`;
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      goToMessage(p.messageId);
+    });
+    a.append(el('span', 'pin-badge', p.kind), ` ${p.message ? snippet(p.message) : p.messageId}`);
+    a.append(el('span', 'sub', `${p.message?.from ?? ''} · ${new Date(p.pinnedAt).toLocaleString('ko-KR')}`));
+    li.append(a);
+    return li;
+  });
+  if (!items.length) items.push(el('li', 'muted', '고정한 글이 없습니다 — 첫 줄을 "결정:" · "계약:" 으로 쓰거나 글의 [고정]'));
+  els.pinList.replaceChildren(...items);
+}
+const TASK_LABEL = { todo: '할 일', doing: '진행', blocked: '막힘', done: '끝' };
+function renderTasks() {
+  if (!state.tasks) {
+    els.taskList.replaceChildren(el('li', 'muted', extrasNote('tasks', '임무 보드를')));
+    return;
+  }
+  const items = state.tasks.map((t) => {
+    const li = el('li', `task ${t.status}`);
+    const top = el('div', 'task-top');
+    top.append(el('span', `task-status ${t.status}`, TASK_LABEL[t.status] || t.status), el('span', 'task-title', `#${t.id} ${t.title}`));
+    const sub = [t.owner || '담당 없음'];
+    if (t.files?.length) sub.push(t.files.join(', '));
+    if (t.commit) sub.push(t.commit.slice(0, 7));
+    li.append(top, el('span', 'sub', sub.join(' · ')));
+    return li;
+  });
+  if (!items.length) items.push(el('li', 'muted', '열린 임무가 없습니다'));
+  els.taskList.replaceChildren(...items);
+}
+// 요약 지점(uptoId 글 바로 뒤)에 "이전 대화 요약 보기" 줄. 지점이 불러온 범위보다 앞이면 맨 위에 최신 것 하나
+function renderSummaryLines() {
+  for (const n of els.messages.querySelectorAll('.summary-line')) n.remove();
+  const first = state.messages[0]?.id;
+  let topDone = false;
+  for (const s of [...state.summaries].sort((a, b) => b.no - a.no)) {
+    const row = els.messages.querySelector(`.row[data-id="${CSS.escape(s.uptoId)}"]`);
+    if (!row && (topDone || !first || s.uptoId >= first)) continue;
+    const line = el('div', 'summary-line');
+    const a = el('a', null, `이전 대화 요약 보기 — ${s.file || `요약/${s.no}.md`}`);
+    a.href = `/api/rooms/${enc(state.room)}/summaries/${s.no}`;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    line.append(a);
+    if (row) {
+      row.after(line);
+      // 줄 뒤에 이어 붙던 글은 이름 머리를 다시 단다
+      const next = line.nextElementSibling;
+      if (next?.classList.contains('cont')) rerenderRow(state.byId.get(next.dataset.id));
+    } else {
+      els.messages.prepend(line);
+      topDone = true;
+    }
+  }
+}
 /* ---------- [창으로]: 에이전트의 터미널 창을 앞으로(에이전트 공유 작업소/창-포커스-제안.md 5절) ----------
  * 세션에 창 정보(hostPid)가 있을 때만 버튼을 보인다. 서버가 501(Windows 아님 등)이면 모든 버튼을 숨긴다.
  * 키 입력은 보내지 않는다 — 창을 앞으로 가져올 뿐, '진행' 은 사람이 친다 */
@@ -1258,8 +1398,10 @@ async function loadRoom() {
   state.total = Math.max(entry?.count ?? 0, messages.length);
   rebuild({ keepScroll: false });
   markSeen(room, messages[messages.length - 1]?.id);
+  loadRoomExtras();
 }
 
+let extrasTick = 0;
 async function pollOnce() {
   if (!state.room) return;
   const gen = state.gen;
@@ -1271,6 +1413,7 @@ async function pollOnce() {
     if (gen !== state.gen) return;
     addFresh(messages.filter((m) => !state.byId.has(m.id)));
     applyRetractions(retractions);
+    if (state.panelOpen || ++extrasTick % 5 === 0) loadRoomExtras(); // 패널이 열려 있으면 매번, 아니면 10초마다
     els.conn.hidden = true;
   } catch (e) {
     if (gen === state.gen && !serverOff) {
@@ -1316,6 +1459,10 @@ async function selectRoom(name) {
     total: 0,
     kbSel: null,
     paused: null,
+    pins: undefined,
+    tasks: undefined,
+    extrasFailed: new Set(),
+    summaries: [],
   });
   renderPause();
   if (parseHash().room !== name) history.replaceState(null, '', `#${enc(name)}`);

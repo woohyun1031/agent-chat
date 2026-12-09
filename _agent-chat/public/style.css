@@ -358,6 +358,19 @@ button.attach-btn { background: none; border: 0; }
 .file-list a { display: block; padding: 6px 8px; border-radius: var(--r-sm); color: var(--text); text-decoration: none; font-size: var(--fs-sm); word-break: break-all; }
 .file-list a:hover { background: var(--bg-soft); }
 .file-list .sub { display: block; color: var(--muted); font-size: var(--fs-xs); }
+.file-list > li.muted { padding: 6px 8px; font-size: var(--fs-sm); }
+.pin-badge { display: inline-block; padding: 0 var(--sp-2); border-radius: var(--r-full); background: var(--accent-soft); color: var(--accent-strong); font-size: var(--fs-xs); font-weight: 600; line-height: 18px; }
+.task-list li.task { padding: 6px 8px; border-radius: var(--r-sm); font-size: var(--fs-sm); }
+.task-top { display: flex; align-items: baseline; gap: var(--sp-2); }
+.task-title { word-break: break-all; }
+.task.done .task-title { color: var(--muted); }
+.task-list .sub { display: block; color: var(--muted); font-size: var(--fs-xs); word-break: break-all; }
+.task-status { flex-shrink: 0; padding: 0 6px; border: 1px solid currentColor; border-radius: var(--r-full); color: var(--muted); font-size: var(--fs-xs); font-weight: 600; line-height: 18px; }
+.task-status.doing { color: var(--working); }
+.task-status.blocked { color: var(--accent); }
+.task-status.done { color: var(--ok-text); }
+.summary-line { margin: var(--sp-2) var(--sp-4); padding: var(--sp-2) var(--sp-3); border: 1px dashed var(--line); border-radius: var(--r-lg); text-align: center; font-size: var(--fs-sm); }
+.summary-line a { color: var(--accent); }
 
 /* ---------- 확인 요청 버튼 줄(글 아래) · primary 버튼 · 아이콘 ---------- */
 .ask-bar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); padding: var(--sp-2) var(--sp-3); background: var(--hit); border: 1px solid var(--hit-line); border-radius: var(--r-lg); font-size: var(--fs-sm); }

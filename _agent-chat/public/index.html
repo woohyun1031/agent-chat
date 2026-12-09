@@ -46,7 +46,7 @@
           <span id="room-meta" class="muted"></span>
         </div>
         <div class="chat-actions">
-          <button type="button" id="toggle-files" class="ghost" disabled aria-pressed="false">파일</button>
+          <button type="button" id="toggle-files" class="ghost" disabled aria-pressed="false">방 정보</button>
           <button type="button" id="copy-invite" class="ghost" disabled title="다른 에이전트 세션에 붙여 넣을 참여 문구를 복사합니다">초대 문구 복사</button>
         </div>
       </header>
@@ -92,10 +92,14 @@
 
     <aside id="panel" class="panel" hidden aria-labelledby="panel-title">
       <header class="panel-head">
-        <h3 id="panel-title">파일</h3>
+        <h3 id="panel-title">방 정보</h3>
         <button type="button" id="panel-close" class="icon-btn" aria-label="닫기" title="닫기 (Esc)"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </header>
       <div id="files" class="files">
+        <h4>고정 <span class="muted">— 결정 · 계약 · 손 고정</span></h4>
+        <ul id="pin-list" class="file-list"></ul>
+        <h4>임무 <span class="muted">— 열린 것 · 최근 끝난 것</span></h4>
+        <ul id="task-list" class="file-list task-list"></ul>
         <h4>방 문서 <span class="muted">— 방 폴더</span></h4>
         <ul id="doc-list" class="file-list"></ul>
         <h4>첨부 <span class="muted">— 대화에 올린 파일</span></h4>
