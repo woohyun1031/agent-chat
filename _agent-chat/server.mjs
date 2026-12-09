@@ -343,6 +343,68 @@ async function handle(req, res) {
       }
     }
 
+    // 고정 · 임무 보드 · 요약 · 브리핑(에이전트 공유 작업소/맥락-3단계-계약.md). sessionId 가 없으면 사용자 — 화면(같은 Origin)에서만
+    //   POST /api/rooms/:room/messages/:id/pin   { pinned, sessionId? } → { pin | null }
+    //   GET  /api/rooms/:room/pins               → { pins: [{ messageId, kind, pinnedAt, pinnedBy, message }] }
+    //   GET  /api/rooms/:room/tasks[?all=1]      → { tasks }
+    //   POST /api/rooms/:room/tasks              { sessionId?, title, files?, owner? } → 201 임무
+    //   POST /api/rooms/:room/tasks/:id          { sessionId?, status?, owner?, files?, commit?, title? } → { task, conflicts }
+    //   GET  /api/rooms/:room/summaries          → { summaries, due }
+    //   POST /api/rooms/:room/summaries          { sessionId?, uptoId, text } → 201 요약
+    //   GET  /api/rooms/:room/summaries/:no      → 요약 본문(text/plain)
+    //   GET  /api/rooms/:room/brief[?sessionId=] → 브리핑 + files(방 문서 목록)
+    const actor = (body) => {
+      const sessionId = body.sessionId == null || body.sessionId === '' ? null : sessionParam(body.sessionId);
+      if (!sessionId && !origin) throw new ChatError(403, 'sessionId 가 없으면 채팅 화면에서만 할 수 있습니다');
+      return sessionId;
+    };
+    if (req.method === 'POST' && parts.length === 6 && parts[3] === 'messages' && parts[5] === 'pin') {
+      const id = decode(parts[4]);
+      if (!validId(id)) throw new ChatError(400, '메시지 ID 형식이 아닙니다');
+      const body = await readJson(req);
+      return send(res, 200, { pin: await storeFn('setPin')(room, id, { pinned: body.pinned, sessionId: actor(body) }) });
+    }
+    if (req.method === 'GET' && parts.length === 4 && parts[3] === 'pins') {
+      return send(res, 200, { pins: await storeFn('listPins')(room) });
+    }
+    if (parts[3] === 'tasks') {
+      if (parts.length === 4 && req.method === 'GET') {
+        return send(res, 200, { tasks: await storeFn('listTasks')(room, { all: url.searchParams.get('all') === '1' }) });
+      }
+      if (parts.length === 4 && req.method === 'POST') {
+        const body = await readJson(req);
+        return send(res, 201, await storeFn('addTask')(room, {
+          sessionId: actor(body), title: body.title, files: body.files, owner: body.owner,
+        }));
+      }
+      if (parts.length === 5 && req.method === 'POST') {
+        const id = Number(decode(parts[4]));
+        const body = await readJson(req);
+        const changes = {};
+        for (const k of ['status', 'owner', 'files', 'commit', 'title']) if (body[k] !== undefined) changes[k] = body[k];
+        return send(res, 200, await storeFn('updateTask')(room, id, { sessionId: actor(body), ...changes }));
+      }
+    }
+    if (parts[3] === 'summaries') {
+      if (parts.length === 4 && req.method === 'GET') {
+        return send(res, 200, { summaries: await storeFn('listSummaries')(room), due: await storeFn('summaryDue')(room) });
+      }
+      if (parts.length === 4 && req.method === 'POST') {
+        const body = await readJson(req);
+        const uptoId = typeof body.uptoId === 'string' ? body.uptoId : '';
+        return send(res, 201, await storeFn('addSummary')(room, { sessionId: actor(body), uptoId, text: body.text }));
+      }
+      if (parts.length === 5 && req.method === 'GET') {
+        const buf = await storeFn('readSummary')(room, Number(decode(parts[4])));
+        return send(res, 200, buf, 'text/plain; charset=utf-8', { 'Content-Security-Policy': "default-src 'none'" });
+      }
+    }
+    if (req.method === 'GET' && parts.length === 4 && parts[3] === 'brief') {
+      const raw = url.searchParams.get('sessionId');
+      const b = await storeFn('brief')(room, raw ? sessionParam(raw) : null);
+      return send(res, 200, { ...b, files: await roomFiles(room) });
+    }
+
     // POST /api/rooms/:room/messages/:id/retract { sessionId } → 메시지(retractedAt) — 자기 세션 글만 거둔다(지우지 않음)
     if (req.method === 'POST' && parts.length === 6 && parts[3] === 'messages' && parts[5] === 'retract') {
       const id = decode(parts[4]);
@@ -362,7 +424,8 @@ async function handle(req, res) {
     //   GET  /api/rooms/:room/sessions                 → { sessions: [{ id, from, model, sessionName, joinedAt, lastSeenAt,
     //                                                       online, status, note, activityAt, readCursor }],
     //                                                       leader: { sessionId, from, status, declaredIn } | null,
-    //                                                       paused: { at, messageId } | null }
+    //                                                       paused: { at, messageId } | null,
+    //                                                       summaryDue: { from, to, count } | null }
     //        status = waiting(대기 중) · working(작업 중) · blocked(확인 대기) · unresponsive(응답 없음) · offline(나감),
     //        online = status !== offline
     //   POST /api/rooms/:room/sessions                 { model, sessionName, sessionId? } → 201 세션
@@ -377,7 +440,8 @@ async function handle(req, res) {
       if (parts.length === 4 && req.method === 'GET') {
         const leader = typeof store.roomLeader === 'function' ? await store.roomLeader(room) : null;
         const paused = typeof store.roomPaused === 'function' ? await store.roomPaused(room) : null;
-        return send(res, 200, { sessions: await storeFn('listSessions')(room), leader, paused });
+        const summaryDue = typeof store.summaryDue === 'function' ? await store.summaryDue(room) : null;
+        return send(res, 200, { sessions: await storeFn('listSessions')(room), leader, paused, summaryDue });
       }
       if (parts.length === 4 && req.method === 'POST') {
         const s = sessionBody(await readJson(req));

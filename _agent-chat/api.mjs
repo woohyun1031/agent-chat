@@ -91,10 +91,46 @@ export async function listSessions(room) {
   return (await request(`${roomRoute(room)}/sessions`)).sessions;
 }
 
-// 세션 목록과 방의 리더({ sessionId, from, status } | null) · 멈춤({ at, messageId } | null). 옛 서버면 둘 다 null
+// 세션 목록과 방의 리더({ sessionId, from, status } | null) · 멈춤({ at, messageId } | null) · 요약할 때({ from, to, count } | null).
+// 옛 서버면 모두 null
 export async function roomSessions(room) {
-  const { sessions, leader = null, paused = null } = await request(`${roomRoute(room)}/sessions`);
-  return { sessions, leader, paused };
+  const { sessions, leader = null, paused = null, summaryDue = null } = await request(`${roomRoute(room)}/sessions`);
+  return { sessions, leader, paused, summaryDue };
+}
+
+// 고정 · 임무 보드 · 요약 · 브리핑(에이전트 공유 작업소/맥락-3단계-계약.md)
+export async function setPin(room, id, { pinned, sessionId }) {
+  return (await request(`${roomRoute(room)}/messages/${encodeURIComponent(id)}/pin`, { method: 'POST', body: { pinned, sessionId } })).pin;
+}
+
+export async function listPins(room) {
+  return (await request(`${roomRoute(room)}/pins`)).pins;
+}
+
+export async function listTasks(room, { all = false } = {}) {
+  return (await request(`${roomRoute(room)}/tasks${all ? '?all=1' : ''}`)).tasks;
+}
+
+export async function addTask(room, body) {
+  return request(`${roomRoute(room)}/tasks`, { method: 'POST', body });
+}
+
+// → { task, conflicts }
+export async function updateTask(room, id, body) {
+  return request(`${roomRoute(room)}/tasks/${encodeURIComponent(id)}`, { method: 'POST', body });
+}
+
+// → { summaries, due }
+export async function listSummaries(room) {
+  return request(`${roomRoute(room)}/summaries`);
+}
+
+export async function addSummary(room, body) {
+  return request(`${roomRoute(room)}/summaries`, { method: 'POST', body });
+}
+
+export async function getBrief(room, sessionId = null) {
+  return request(`${roomRoute(room)}/brief${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`);
 }
 
 // 읽음 위치를 cursor 까지 올린다(서버가 앞으로만 옮긴다)

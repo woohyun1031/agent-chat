@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { createBoard } from './board.mjs';
 import {
   ChatError, MAX_TEXT, ROOT, USER_NAME, isAddressedTo, newId, parseDecision, parseMessage, parseRoomControl, stamp,
   validFrom, validId, validRoomName,
@@ -106,7 +107,8 @@ function previewText(text) {
   return chars.length > 80 ? `${chars.slice(0, 80).join('')}…` : chars.join('');
 }
 
-export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) {
+// progressDelayMs: 진행 현황.md 를 모아 쓰는 시간(board.mjs). 시험에서만 줄인다
+export async function openStore({ root = ROOT, dbPath = defaultDbPath(), progressDelayMs } = {}) {
   root = path.resolve(root);
   if (dbPath !== ':memory:') {
     dbPath = path.resolve(dbPath);
@@ -224,9 +226,95 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     }
   }
 
+  // 고정 · 임무 보드 · 요약 · 진행 현황.md(board.mjs). 진행 현황에 쓸 리더 · 세션은 그때그때 읽는다
+  const board = createBoard({
+    db, root, getMessage: (room, id) => getMessage(room, id),
+    snapshot: (room) => ({ leader: roomLeader(room), sessions: listSessions(room) }),
+    ...(progressDelayMs === undefined ? {} : { progressDelayMs }),
+  });
+  // 메시지 객체: 행 + 첨부 + 고정 종류(결정 · 계약 · 고정 | null)
+  const toMessage = (row) => ({ ...messageFromRow(row, attachmentsForMessage), pinned: board.pinKindOf(row.id) });
+
   function requireRoom(room) {
     roomPath(root, room);
     if (!roomExists.get(room)) throw new ChatError(404, `방이 없습니다: ${room}`);
+  }
+
+  // 고정 · 임무 · 요약을 바꾸는 이: 세션이면 그 표시 이름(활성 세션만), 없으면 사용자(화면 — server.mjs 가 Origin 을 본다)
+  function actorName(room, sessionId) {
+    if (sessionId == null) return USER_NAME;
+    requireSessionId(sessionId);
+    const s = sessionRow.get(room, sessionId);
+    if (!s || s.left_at !== null) throw new ChatError(404, '활성 세션이 없습니다');
+    return s.from_name;
+  }
+
+  function setPin(room, id, { pinned, sessionId = null } = {}) {
+    requireRoom(room);
+    return board.setPin(room, id, { pinned, by: actorName(room, sessionId) });
+  }
+  function listPins(room, opts) {
+    requireRoom(room);
+    return board.listPins(room, opts);
+  }
+  function listTasks(room, opts) {
+    requireRoom(room);
+    return board.listTasks(room, opts);
+  }
+  function addTask(room, { sessionId = null, title, files, owner } = {}) {
+    requireRoom(room);
+    return board.addTask(room, { title, files, owner, by: actorName(room, sessionId) });
+  }
+  function updateTask(room, id, { sessionId = null, ...changes } = {}) {
+    requireRoom(room);
+    return board.updateTask(room, id, { ...changes, by: actorName(room, sessionId) });
+  }
+  function listSummaries(room) {
+    requireRoom(room);
+    return board.listSummaries(room);
+  }
+  function summaryDue(room) {
+    requireRoom(room);
+    return board.summaryDue(room);
+  }
+  async function addSummary(room, { sessionId = null, uptoId, text } = {}) {
+    requireRoom(room);
+    return board.addSummary(room, { uptoId, text, by: actorName(room, sessionId) });
+  }
+  async function readSummary(room, no) {
+    requireRoom(room);
+    return board.readSummary(room, no);
+  }
+
+  // 브리핑(B): 새로 들어오거나 깨어난 에이전트용 한 화면. 읽음 위치는 옮기지 않는다.
+  // 안 읽은 글 = 세션의 읽음 위치(없으면 최근 요약 지점, 그것도 없으면 처음) 뒤의 거두지 않은 글, 그중 우선 글(사용자 · 나 지목 · @all) 최근 10건
+  function brief(room, sessionId = null) {
+    requireRoom(room);
+    let self = null;
+    if (sessionId !== null) {
+      requireSessionId(sessionId);
+      self = sessionRow.get(room, sessionId) ?? null;
+      if (!self) throw new ChatError(404, '이 방에 들어온 적 없는 세션입니다');
+    }
+    const summary = board.latestSummary(room);
+    const since = self?.read_cursor ?? summary?.uptoId ?? '';
+    const rows = db.prepare(`SELECT ${MESSAGE_COLS} FROM messages WHERE room = ? AND id > ? AND retracted_at IS NULL ORDER BY id`)
+      .all(room, since);
+    const names = self ? [self.from_name, self.session_name] : [];
+    const priority = rows.filter((r) => r.session_id !== self?.id &&
+      (r.from_name === USER_NAME || isAddressedTo({ text: r.text }, names)));
+    return {
+      room,
+      self: self ? sessionView(self) : null,
+      leader: roomLeader(room),
+      paused: roomPaused(room),
+      sessions: listSessions(room).filter((s) => s.status !== 'offline'),
+      tasks: board.listTasks(room).filter((t) => t.status !== 'done'), // 열린 임무만(GET …/tasks 기본 목록은 최근 끝난 것도 준다)
+      pins: board.listPins(room, { limit: 10 }),
+      summary,
+      summaryDue: board.summaryDue(room),
+      unread: { since: since || null, count: rows.length, priority: priority.slice(-10).map(toMessage) },
+    };
   }
 
   function readMessages(room, { since = null, last = null } = {}) {
@@ -242,7 +330,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     } else {
       rows = db.prepare(`SELECT ${MESSAGE_COLS} FROM messages WHERE room = ? ORDER BY id`).all(room);
     }
-    return rows.map((row) => messageFromRow(row, attachmentsForMessage));
+    return rows.map((row) => toMessage(row));
   }
 
   // 방에서 거둔 글(최근 RETRACTIONS_MAX 건) — 화면이 이미 받은 글을 흐리게 바꾸는 데 쓴다
@@ -273,8 +361,10 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
         }
         db.exec('COMMIT');
       } catch (err) { db.exec('ROLLBACK'); throw err; }
+      // 고정된 글이면 진행 현황.md 의 고정 목록에서도 빠지게 다시 쓴다
+      if (board.pinKindOf(id)) board.scheduleProgress(room);
     }
-    return messageFromRow(getMessageRow.get(room, id), attachmentsForMessage);
+    return toMessage(getMessageRow.get(room, id));
   }
 
   // 방 멈춤(J) 상태: { at, messageId } | null
@@ -289,7 +379,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     if (!validId(id)) throw new ChatError(400, '메시지 ID가 올바르지 않습니다');
     const row = getMessageRow.get(room, id);
     if (!row) throw new ChatError(404, '메시지가 없습니다');
-    return messageFromRow(row, attachmentsForMessage);
+    return toMessage(row);
   }
 
   // 방 목록 + 마지막 글 미리보기(보낸이 · 앞 80자, 줄바꿈은 공백으로). 글이 없으면 셋 다 null
@@ -334,6 +424,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
 
   async function deleteRoom(room) {
     requireRoom(room);
+    board.cancelProgress(room); // 예약된 진행 현황 쓰기가 옮긴 방 폴더를 되살리지 않게
     const archivedAs = await archiveRoomFolder(room);
     let deletedMessages;
     db.exec('BEGIN IMMEDIATE');
@@ -531,7 +622,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     return db.prepare(`SELECT ${MESSAGE_COLS} FROM messages WHERE room = ? AND id > ? AND retracted_at IS NULL ORDER BY id`)
       .all(room, base)
       .filter((r) => r.session_id !== session.id && (r.from_name === '사용자' || isAddressedTo({ text: r.text }, names)))
-      .map((r) => messageFromRow(r, attachmentsForMessage));
+      .map((r) => toMessage(r));
   }
 
   function postMessage(room, from, text, { replyTo = null, attachmentIds = [], sessionId = null, basedOn = null, force = false } = {}) {
@@ -610,13 +701,14 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
             .run(room, request.session_id, request.at);
         }
       }
+      board.autoPin(room, id, body, sender.trim(), at); // 첫 줄 "결정:" · "계약:" 은 고정
       const attach = db.prepare('UPDATE attachments SET message_id = ? WHERE id = ? AND room = ? AND message_id IS NULL');
       for (const attachmentId of attachmentIds) {
         if (attach.run(id, attachmentId, room).changes !== 1) throw new ChatError(409, '첨부가 이미 사용되었습니다');
       }
       db.exec('COMMIT');
     } catch (err) { db.exec('ROLLBACK'); throw err; }
-    return messageFromRow(getMessageRow.get(room, id), attachmentsForMessage);
+    return toMessage(getMessageRow.get(room, id));
   }
 
   function addAttachment(room, name, type, bytes) {
@@ -677,9 +769,11 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
   return {
     dbPath, migration, listRooms, createRoom, deleteRoom, readMessages, getMessage, postMessage,
     listRetractions, retractMessage, roomPaused,
+    setPin, listPins, listTasks, addTask, updateTask, listSummaries, summaryDue, addSummary, readSummary, brief,
+    writeProgress: async (room) => { requireRoom(room); return board.writeProgress(room); },
     addAttachment, readAttachment, listParticipants,
     joinSession, heartbeatSession, setSessionActivity, leaveSession, listSessions, getSession, markRead, roomLeader,
     listManagedAgents, getManagedAgent, addManagedAgent, stopManagedAgent,
-    close: () => db.close(),
+    close: () => { board.close(); db.close(); },
   };
 }

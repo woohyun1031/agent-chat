@@ -11,6 +11,10 @@
 //   node chat.mjs post  --room <방> (--from <이름> | --session-id <UUID>) (--text "<내용>" | --file <UTF-8 파일> | 표준 입력) [--reply-to <메시지 ID>] [--based-on <ID>] [--force]
 //   node chat.mjs wait  --room <방> --me <이름> [--session-id <UUID>] [--since <ID|NONE>] [--mentions] [--timeout <분>] [--interval <초>] [--settle <초>]
 //   node chat.mjs retract --room <방> --session-id <UUID> --id <메시지 ID>
+//   node chat.mjs brief --room <방> [--session-id <UUID>]
+//   node chat.mjs pin   --room <방> --session-id <UUID> --id <메시지 ID> [--off]
+//   node chat.mjs task  (list [--all] | add --title "<제목>" [--files a,b] [--owner <이름>] | claim|block|todo --id <n> | done --id <n> [--commit <hash>]) --room <방> [--session-id <UUID>]
+//   node chat.mjs summary (list | add --upto <메시지 ID> --file <UTF-8 md>) --room <방> [--session-id <UUID>]
 // --session-id 를 주면 서버가 읽음 위치를 기억한다: --since 없이 read · wait 하면 거기서부터, 받은 만큼 앞으로 옮긴다
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -29,8 +33,9 @@ import {
   wakeFor,
 } from './lib.mjs';
 import {
-  createRoom, getMessage, heartbeatSession, joinSession, leaveSession, listParticipants,
-  listRooms, markRead, postMessage, readMessages, retractMessage, roomSessions, setSessionStatus,
+  addSummary, addTask, createRoom, getBrief, getMessage, heartbeatSession, joinSession, leaveSession, listParticipants,
+  listPins, listRooms, listSummaries, listTasks, markRead, postMessage, readMessages, retractMessage, roomSessions,
+  setPin, setSessionStatus, updateTask,
 } from './api.mjs';
 
 const STATUS_LABEL = { waiting: '대기 중', working: '작업 중', blocked: '확인 대기', unresponsive: '응답 없음', offline: '나감' };
@@ -65,13 +70,24 @@ const USAGE = `사용법:
   node chat.mjs post  --room <방> (--from <이름> | --session-id <UUID>) (--text "<내용>" | --file <UTF-8 파일> | 표준 입력) [--reply-to <메시지 ID>] [--based-on <ID>] [--force]
   node chat.mjs wait  --room <방> --me <이름> [--session-id <UUID>] [--since <ID|NONE>] [--mentions] [--timeout <분, 기본 9>] [--interval <초, 기본 5>] [--settle <초, 기본 5>]
   node chat.mjs retract --room <방> --session-id <UUID> --id <메시지 ID>
+  node chat.mjs brief --room <방> [--session-id <UUID>]
+  node chat.mjs read  --room <방> --pinned
+  node chat.mjs pin   --room <방> --session-id <UUID> --id <메시지 ID> [--off]
+  node chat.mjs task list  --room <방> [--all]
+  node chat.mjs task add   --room <방> --session-id <UUID> --title "<제목>" [--files a,b] [--owner <이름>]
+  node chat.mjs task claim|block|todo --room <방> --session-id <UUID> --id <n>
+  node chat.mjs task done  --room <방> --session-id <UUID> --id <n> [--commit <hash>]
+  node chat.mjs summary list --room <방>
+  node chat.mjs summary add  --room <방> --session-id <UUID> --upto <메시지 ID> --file <UTF-8 md>
 
 출력 끝 줄의 "CURSOR <ID|NONE>" 를 다음 read · wait 의 --since 로 넘기면 새 메시지만 받습니다.
 --session-id 를 주면 서버가 읽음 위치를 기억하므로 --since 를 빼도 이어서 받습니다.
 post 가 "STALE <n>" 과 함께 종료 코드 3 으로 끝나면, 읽은 뒤에 사용자 글 · 나를 부른 글이 와서 올리지 않은 것입니다.
 출력된 새 글을 보고 다시 쓰거나(그냥 다시 post), 안 쓰거나, 그대로 올리려면 --force.
 post 가 "HOLD <ID>" 와 함께 종료 코드 4 로 끝나면 사용자가 '그만' 으로 방을 멈춘 것입니다. 올리지 말고 wait 로 기다립니다.
-retract 는 내가 올린 글을 '거둠'(흐리게 · 줄 긋기)으로 바꿉니다. 지우지는 않습니다.`;
+retract 는 내가 올린 글을 '거둠'(흐리게 · 줄 긋기)으로 바꿉니다. 지우지는 않습니다.
+brief 는 리더 · 에이전트 · 열린 임무 · 고정 · 요약 · 안 읽은 우선 글을 한 화면으로 보여 줍니다(읽음 위치는 그대로).
+첫 줄이 "결정:" · "계약:" 인 글은 저절로 고정됩니다.`;
 
 function parseArgs(argv) {
   const opts = {};
@@ -112,7 +128,8 @@ function since(opts) {
 
 function printMessages(msgs) {
   for (const m of msgs) {
-    process.stdout.write(`[${m.from} · ${formatLocal(m.at)}] (${m.id})${m.retractedAt ? ' [거둠]' : ''}\n`);
+    const tags = `${m.pinned ? ` [고정 · ${m.pinned}]` : ''}${m.retractedAt ? ' [거둠]' : ''}`;
+    process.stdout.write(`[${m.from} · ${formatLocal(m.at)}] (${m.id})${tags}\n`);
     if (m.replyTo) process.stdout.write(`↳ ${m.replyTo}\n`);
     process.stdout.write(`${m.text}\n---\n`);
   }
@@ -150,9 +167,36 @@ async function saveCursor(room, sessionId, cursor) {
 async function cmdRead(opts) {
   const room = need(opts, 'room');
   const sessionId = opts['session-id'] === undefined ? null : need(opts, 'session-id');
+  if (opts.pinned !== undefined) {
+    if (opts.pinned !== true) throw new ChatError(2, '--pinned 는 값 없는 플래그입니다');
+    const pins = await listPins(room);
+    if (!pins.length) process.stdout.write('고정된 글이 없습니다.\n');
+    printMessages(pins.map((p) => p.message));
+    return;
+  }
   let s = since(opts);
-  // --since 가 없으면 서버가 기억한 읽음 위치부터(처음이면 예전처럼 최근 --last 건)
-  if (s === undefined && sessionId) s = (await sessionInfo(room, sessionId)).self?.readCursor ?? undefined;
+  // --since 가 없으면 서버가 기억한 읽음 위치부터. 처음 들어온 세션이면 최근 요약 뒤의 최근 --last 건(요약이 없으면 그냥 최근 --last 건)
+  let fromSummary = null;
+  if (s === undefined && sessionId) {
+    s = (await sessionInfo(room, sessionId)).self?.readCursor ?? undefined;
+    if (s === undefined) {
+      // 요약 기능이 없는 옛 서버(404)만 넘어간다. 다른 오류는 요약을 못 본 채 커서를 옮기지 않게 그대로 드러낸다
+      const listed = await listSummaries(room).catch((err) => {
+        if (err instanceof ChatError && err.status === 404) return { summaries: [] };
+        throw err;
+      });
+      fromSummary = listed.summaries.at(-1) ?? null;
+    }
+  }
+  if (fromSummary) {
+    process.stdout.write(`SUMMARY ${fromSummary.file} (${fromSummary.uptoId} 까지) — 이전 대화는 방 폴더의 이 요약으로 읽으세요\n`);
+    const msgs = (await readMessages(room, { since: fromSummary.uptoId })).slice(-num(opts, 'last', 20));
+    printMessages(msgs);
+    const cursor = msgs.at(-1)?.id ?? fromSummary.uptoId;
+    await saveCursor(room, sessionId, cursor);
+    process.stdout.write(`CURSOR ${cursor}\n`);
+    return;
+  }
   const last = s === undefined ? num(opts, 'last', 20) : (opts.last === undefined ? null : num(opts, 'last', 20));
   const msgs = await readMessages(room, { since: s ?? null, last });
   printMessages(msgs);
@@ -165,8 +209,9 @@ async function cmdRead(opts) {
 async function cmdWho(opts) {
   const room = need(opts, 'room');
   const participants = await listParticipants(room);
-  const { sessions, leader, paused } = await roomSessions(room);
+  const { sessions, leader, paused, summaryDue } = await roomSessions(room);
   if (paused) process.stdout.write(`멈춤 중: ${formatLocal(paused.at)} 사용자 글 ${paused.messageId} — 사용자가 다시 쓸 때까지 post 는 HOLD\n`);
+  if (summaryDue) process.stdout.write(`${dueLine(summaryDue)}\n`);
   if (leader) process.stdout.write(`리더: ${leader.from} (${STATUS_LABEL[leader.status] ?? leader.status})\n`);
   process.stdout.write('세션 상태 (wait · status 선언 기준)\n');
   for (const session of sessions) {
@@ -225,6 +270,108 @@ async function cmdRetract(opts) {
   if (!validId(id)) throw new ChatError(2, '--id 값이 메시지 ID 형식이 아닙니다');
   const msg = await retractMessage(room, id, need(opts, 'session-id'));
   process.stdout.write(`RETRACTED ${msg.id}\n`);
+}
+
+const TASK_LABEL = { todo: '할 일', doing: '진행 중', blocked: '막힘', done: '끝남' };
+const taskLine = (t) =>
+  `#${t.id} [${TASK_LABEL[t.status] ?? t.status}] ${t.title} — ${t.owner ?? '담당 없음'}` +
+  `${t.files.length ? ` · ${t.files.join(', ')}` : ''}${t.commit ? ` · ${t.commit}` : ''}`;
+const dueLine = (d) => `요약 필요: ${d.from} ~ ${d.to} (지점 뒤 ${d.count}건) — 리더가 summary add --upto ${d.to}`;
+const firstLine = (text) => String(text ?? '').split('\n').find((l) => l.trim())?.trim() ?? '';
+
+async function cmdPin(opts) {
+  const room = need(opts, 'room');
+  const id = need(opts, 'id');
+  if (!validId(id)) throw new ChatError(2, '--id 값이 메시지 ID 형식이 아닙니다');
+  if (opts.off !== undefined && opts.off !== true) throw new ChatError(2, '--off 는 값 없는 플래그입니다');
+  const pinned = opts.off === undefined;
+  await setPin(room, id, { pinned, sessionId: need(opts, 'session-id') });
+  process.stdout.write(`${pinned ? 'PINNED' : 'UNPINNED'} ${id}\n`);
+}
+
+// task list · add · claim(진행 중) · block(막힘) · todo(되돌리기) · done(끝, --commit)
+async function cmdTask(sub, opts) {
+  const room = need(opts, 'room');
+  if (sub === 'list') {
+    if (opts.all !== undefined && opts.all !== true) throw new ChatError(2, '--all 은 값 없는 플래그입니다');
+    const tasks = await listTasks(room, { all: opts.all === true });
+    if (!tasks.length) process.stdout.write('임무가 없습니다.\n');
+    for (const t of tasks) process.stdout.write(`${taskLine(t)}\n`);
+    return;
+  }
+  const sessionId = need(opts, 'session-id');
+  if (sub === 'add') {
+    const body = { sessionId, title: need(opts, 'title') };
+    if (opts.files !== undefined) body.files = need(opts, 'files');
+    if (opts.owner !== undefined) body.owner = need(opts, 'owner');
+    const t = await addTask(room, body);
+    process.stdout.write(`TASK ${t.id}\n`);
+    return;
+  }
+  const status = { claim: 'doing', block: 'blocked', todo: 'todo', done: 'done' }[sub];
+  if (!status) throw new ChatError(2, `알 수 없는 task 명령: ${sub ?? '(없음)'} — list · add · claim · block · todo · done`);
+  const id = Number(need(opts, 'id'));
+  if (!Number.isSafeInteger(id) || id <= 0) throw new ChatError(2, '--id 는 임무 번호여야 합니다');
+  const body = { sessionId, status };
+  if (opts.commit !== undefined) {
+    if (sub !== 'done') throw new ChatError(2, '--commit 은 task done 에만 씁니다');
+    body.commit = need(opts, 'commit');
+  }
+  const { task, conflicts } = await updateTask(room, id, body);
+  process.stdout.write(`TASK ${task.id} ${task.status}\n`);
+  // 다른 담당의 진행 중 임무와 파일이 겹치면 알린다(막지는 않는다) — 리더에게 순서를 물어본다
+  for (const c of conflicts) process.stdout.write(`CONFLICT #${c.task.id} ${c.task.owner ?? '-'} ${c.files[1]}\n`);
+}
+
+async function cmdSummary(sub, opts) {
+  const room = need(opts, 'room');
+  if (sub === 'list') {
+    const { summaries, due } = await listSummaries(room);
+    if (!summaries.length) process.stdout.write('요약이 없습니다.\n');
+    for (const s of summaries) process.stdout.write(`${s.file}\t${s.uptoId} 까지\t${s.createdBy} · ${formatLocal(s.createdAt)}\n`);
+    if (due) process.stdout.write(`${dueLine(due)}\n`);
+    return;
+  }
+  if (sub !== 'add') throw new ChatError(2, `알 수 없는 summary 명령: ${sub ?? '(없음)'} — list · add`);
+  const uptoId = need(opts, 'upto');
+  if (!validId(uptoId)) throw new ChatError(2, '--upto 값이 메시지 ID 형식이 아닙니다');
+  const text = (await fs.readFile(need(opts, 'file'), 'utf8')).replace(/^﻿/, '');
+  const s = await addSummary(room, { sessionId: need(opts, 'session-id'), uptoId, text });
+  process.stdout.write(`SUMMARY ${s.no} ${s.file}\n`);
+}
+
+// 한 화면 브리핑. 읽음 위치는 옮기지 않는다 — 우선 글에 답하려면 read 로 이어 읽는다
+async function cmdBrief(opts) {
+  const room = need(opts, 'room');
+  const sessionId = opts['session-id'] === undefined ? null : need(opts, 'session-id');
+  const b = await getBrief(room, sessionId);
+  const out = (line = '') => process.stdout.write(`${line}\n`);
+  out(`# ${room}${b.self ? ` — 나: ${b.self.from}` : ''}`);
+  if (b.paused) out(`멈춤 중: ${formatLocal(b.paused.at)} 사용자 글 ${b.paused.messageId} — 사용자가 다시 쓸 때까지 post 는 HOLD`);
+  out(b.leader ? `리더: ${b.leader.from} (${STATUS_LABEL[b.leader.status] ?? b.leader.status})` : '리더: 없음');
+  out('');
+  out('## 에이전트');
+  if (!b.sessions.length) out('(접속한 에이전트 없음)');
+  for (const s of b.sessions) out(`${s.from}\t${STATUS_LABEL[s.status] ?? s.status}${s.note ? `\t${s.note}` : ''}`);
+  out('');
+  out('## 임무');
+  if (!b.tasks.length) out('(임무 없음)');
+  for (const t of b.tasks) out(taskLine(t));
+  out('');
+  out('## 고정');
+  if (!b.pins.length) out('(고정 없음)');
+  for (const p of b.pins) out(`[${p.kind}] ${firstLine(p.message.text)} — ${p.message.from} · ${formatLocal(p.message.at)} (${p.messageId})`);
+  out('');
+  out('## 요약');
+  out(b.summary ? `${b.summary.file} (${b.summary.uptoId} 까지)` : '(요약 없음)');
+  if (b.summaryDue) out(dueLine(b.summaryDue));
+  out('');
+  out('## 방 문서');
+  if (!b.files?.length) out('(문서 없음)');
+  for (const f of b.files ?? []) out(`${f.name}\t${formatLocal(f.mtime)}`);
+  out('');
+  out(`## 안 읽은 글 ${b.unread.count}건${b.unread.since ? ` (${b.unread.since} 뒤)` : ''} — 우선 글 ${b.unread.priority.length}건`);
+  printMessages(b.unread.priority);
 }
 
 // 상태 선언: --working "<임무>"(작업 중) · --blocked "<할 일>"(확인 대기) · --idle(선언 해제 → wait 상태를 따름)
@@ -360,8 +507,16 @@ async function main() {
     process.stdout.write(`${USAGE}\n`);
     return;
   }
+  // 하위 명령이 있는 것: task <list|add|claim|block|todo|done> · summary <list|add>
+  if (cmd === 'task' || cmd === 'summary') {
+    const [sub, ...more] = rest;
+    const subOpts = parseArgs(more);
+    return cmd === 'task' ? cmdTask(sub, subOpts) : cmdSummary(sub, subOpts);
+  }
   const opts = parseArgs(rest);
   if (cmd === 'rooms') return cmdRooms();
+  if (cmd === 'brief') return cmdBrief(opts);
+  if (cmd === 'pin') return cmdPin(opts);
   if (cmd === 'who') return cmdWho(opts);
   if (cmd === 'join') {
     const room = need(opts, 'room');
