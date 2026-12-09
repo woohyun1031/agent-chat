@@ -247,7 +247,16 @@ function statusText(s) {
 }
 
 // 마크다운 기호를 걷어낸 한 줄 글(답글 인용 · 알림 · 방 목록 미리보기). 표는 칸을 · 로 잇는다
+// 결정 글("✅ 적용: <요청 ID>")은 ID 대신 '✅ 적용 — <요청한 이름> 요청' 으로 줄인다(방 목록 미리보기 · 인용 · 알림)
+function decisionSummary(text) {
+  const hit = DECISION_RE.exec(String(text || ''));
+  if (!hit) return null;
+  const who = /^\d{8}T\d{9}Z-(.+)-[0-9a-f]{4}$/u.exec(hit[1] || hit[2])?.[1];
+  return `${hit[1] ? '✅ 적용' : '❌ 취소'}${who ? ` — ${who} 요청` : ''}`;
+}
 function plainText(text) {
+  const decided = decisionSummary(text);
+  if (decided) return decided;
   return String(text || '')
     .replace(/```[^\n]*\n[\s\S]*?(?:```|$)/g, ' [코드] ')
     .replace(/(?:\|\s*:?-{3,}:?\s*)+\|?/g, ' ')
