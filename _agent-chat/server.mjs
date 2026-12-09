@@ -3,10 +3,13 @@
 // 방 문서(계획서 등)는 지금처럼 공유 폴더의 방 폴더에 두고 읽기만 한다. Node 22 내장 모듈만 쓴다.
 //   node server.mjs [--port 4317]   → http://127.0.0.1:4317/
 // 127.0.0.1 에만 열고, Host · Origin 을 검사해 다른 웹 페이지가 끼어들지 못하게 한다.
+import { execFile } from 'node:child_process';
 import http from 'node:http';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { ChatError, MAX_TEXT, ROOT, listRoomFiles, readRoomFile, validFrom, validId, validRoomName } from './lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -163,7 +166,38 @@ function sessionBody(body) {
   const sessionName = pick('sessionName', 40);
   if (model !== undefined) out.model = model;
   if (sessionName !== undefined) out.sessionName = sessionName;
+  // 창 정보(선택): 양의 정수 PID 둘과 창 프로세스 이름. hostPid 가 있을 때만 받는다
+  if (body.hostPid != null) {
+    const pid = (k) => {
+      const v = body[k];
+      if (v == null) return null;
+      if (!Number.isSafeInteger(v) || v <= 0 || v > 0x7fffffff) throw new ChatError(400, `${k} 는 양의 정수여야 합니다`);
+      return v;
+    };
+    out.hostPid = pid('hostPid');
+    out.agentPid = pid('agentPid');
+    const name = typeof body.hostName === 'string' ? body.hostName.trim() : '';
+    if (name.length > 40 || /[\r\n]/.test(name)) throw new ChatError(400, 'hostName 은 40자 이하 한 줄이어야 합니다');
+    out.hostName = name || null;
+  }
   return out;
+}
+
+// 확인 요청 카드 [창으로]: 그 세션의 터미널 창을 앞으로(Windows, win/focus.ps1). 결과 { focused, flashed, title, hwnd, method, windows }
+// 키 입력은 보내지 않는다. 스크립트는 콘솔에 붙었다 떼므로 결과를 임시 파일로 받는다
+async function focusWindow(s) {
+  const out = path.join(os.tmpdir(), `agent-chat-focus-${process.pid}-${Date.now()}.json`);
+  try {
+    await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', path.join(HERE, 'win', 'focus.ps1'), '-AgentPid', String(s.agentPid ?? 0), '-HostPid', String(s.hostPid), '-Out', out],
+    { windowsHide: true, timeout: 15_000 });
+    const result = JSON.parse(await fs.readFile(out, 'utf8'));
+    return { ...result, agentPid: s.agentPid, hostPid: s.hostPid, hostName: s.hostName };
+  } catch (err) {
+    throw new ChatError(500, `창을 앞으로 가져오지 못했습니다: ${err.message}`);
+  } finally {
+    await fs.rm(out, { force: true }).catch(() => {});
+  }
 }
 
 // 방 폴더가 아직 없으면 문서가 없는 것으로 본다(대화는 DB 에 있고, 방 폴더는 문서를 둘 때 생긴다)
@@ -288,6 +322,9 @@ async function handle(req, res) {
     //   POST /api/rooms/:room/sessions/:id/status      { activity: 'working'|'blocked'|null, note?: 문자열(40자) } → 세션
     //   POST /api/rooms/:room/sessions/:id/read        { cursor: 메시지 ID } → 세션 (읽음 위치는 앞으로만 간다)
     //   POST /api/rooms/:room/sessions/:id/leave       → 세션
+    //   POST /api/rooms/:room/sessions/:id/focus       → { focused, flashed, title, hwnd, windows, … } 그 세션의 터미널 창을 앞으로
+    //        (화면 전용 — Origin 필요. Windows 가 아니면 501, 세션에 창 정보가 없으면 409)
+    //   세션 응답에는 창 정보 agentPid · hostPid · hostName(없으면 null)도 들어 있다 — join 본문으로 받는다
     if (parts[3] === 'sessions') {
       if (parts.length === 4 && req.method === 'GET') {
         const leader = typeof store.roomLeader === 'function' ? await store.roomLeader(room) : null;
@@ -297,10 +334,18 @@ async function handle(req, res) {
         const s = sessionBody(await readJson(req));
         return send(res, 201, await storeFn('joinSession')(room, s));
       }
-      if (parts.length === 6 && req.method === 'POST' && ['heartbeat', 'leave', 'status', 'read'].includes(parts[5])) {
+      if (parts.length === 6 && req.method === 'POST' && ['heartbeat', 'leave', 'status', 'read', 'focus'].includes(parts[5])) {
         const body = await readJson(req); // 본문은 비워도 되지만, 다른 사이트의 단순 폼 전송을 막으려고 JSON 형식은 요구한다
         const id = sessionParam(decode(parts[4]));
         if (parts[5] === 'leave') return send(res, 200, await storeFn('leaveSession')(room, id));
+        if (parts[5] === 'focus') {
+          if (!origin) throw new ChatError(403, '창으로 가기는 채팅 화면에서만 할 수 있습니다');
+          if (process.platform !== 'win32') throw new ChatError(501, 'Windows 에서만 창을 앞으로 가져올 수 있습니다');
+          const s = await storeFn('getSession')(room, id);
+          if (!s) throw new ChatError(404, '세션이 없습니다');
+          if (!s.hostPid) throw new ChatError(409, '이 세션은 창 정보가 없습니다(옛 CLI 로 들어왔거나 창을 못 찾음)');
+          return send(res, 200, await focusWindow(s));
+        }
         if (parts[5] === 'read') {
           const cursor = typeof body.cursor === 'string' ? body.cursor : '';
           if (!validId(cursor)) throw new ChatError(400, 'cursor 값이 메시지 ID 형식이 아닙니다');

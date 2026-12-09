@@ -11,10 +11,15 @@
 //   node chat.mjs post  --room <방> (--from <이름> | --session-id <UUID>) (--text "<내용>" | --file <UTF-8 파일> | 표준 입력) [--reply-to <메시지 ID>] [--based-on <ID>] [--force]
 //   node chat.mjs wait  --room <방> --me <이름> [--session-id <UUID>] [--since <ID|NONE>] [--mentions] [--timeout <분>] [--interval <초>] [--settle <초>]
 // --session-id 를 주면 서버가 읽음 위치를 기억한다: --since 없이 read · wait 하면 거기서부터, 받은 만큼 앞으로 옮긴다
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import {
   ChatError,
   formatLocal,
+  pickWindowOwner,
   shouldWakeForMessage,
   validId,
   wakeFor,
@@ -25,6 +30,21 @@ import {
 } from './api.mjs';
 
 const STATUS_LABEL = { waiting: '대기 중', working: '작업 중', blocked: '확인 대기', unresponsive: '응답 없음', offline: '나감' };
+const CHAIN_PS1 = path.join(path.dirname(fileURLToPath(import.meta.url)), 'win', 'chain.ps1');
+
+// join 때 창 정보: Windows 에서 부모 프로세스 사슬을 따라가 에이전트 프로세스(claude · codex …)와 창을 가진 프로세스를 찾는다.
+// 화면의 확인 요청 카드 [창으로] 가 이 정보로 그 터미널 창을 앞으로 가져온다. 못 찾거나 시간이 걸리면 null — join 은 그대로 된다
+async function windowInfo() {
+  if (process.platform !== 'win32' || process.env.AGENT_CHAT_NO_WINDOW) return null;
+  try {
+    const { stdout } = await promisify(execFile)('powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', CHAIN_PS1, '-StartPid', String(process.pid)],
+      { encoding: 'utf8', windowsHide: true, timeout: 8000 });
+    return pickWindowOwner(JSON.parse(stdout));
+  } catch {
+    return null;
+  }
+}
 const STALE_EXIT = 3; // post 가 올리기 직전 검사에 걸렸을 때의 종료 코드
 let onWaitEnd = null; // wait 가 오류로 끝날 때 '기다림 끝'을 알리는 함수(cmdWait 가 채운다)
 
@@ -298,12 +318,15 @@ async function main() {
   if (cmd === 'join') {
     const room = need(opts, 'room');
     const sessionId = opts['session-id'] === undefined ? null : need(opts, 'session-id');
+    const win = await windowInfo();
     const session = await joinSession(room, {
       model: sessionId ? undefined : need(opts, 'model'),
       sessionName: sessionId ? undefined : need(opts, 'session'),
       sessionId,
+      ...(win ?? {}),
     });
     process.stdout.write(`SESSION ${session.id}\nNAME ${session.from}\n`);
+    if (session.hostPid) process.stdout.write(`WINDOW ${session.hostName ?? '?'} pid ${session.hostPid} (agent pid ${session.agentPid ?? '?'})\n`);
     return;
   }
   if (cmd === 'leave') {

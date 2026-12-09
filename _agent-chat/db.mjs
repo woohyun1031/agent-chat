@@ -23,7 +23,7 @@ const ACTIVITIES = new Set(['working', 'blocked']);
 // 확인 요청 글: 어느 줄이든 줄 처음 또는 공백 · ( [ · — . - 뒤의 "확인 대기:" — 화면 카드(public/app.js ASK_RE)와 같은 규칙
 const ASK_RE = /(^|[\s(\[·—.-])확인\s*대기\s*[:：]\s*(.+)/mu;
 const OFFLINE = { status: 'offline', note: null, activityAt: null };
-const SESSION_COLS = `s.id,s.model,s.session_name,s.from_name,
+const SESSION_COLS = `s.id,s.model,s.session_name,s.from_name,s.agent_pid,s.host_pid,s.host_name,
     sr.joined_at,sr.last_seen_at,sr.left_at,sr.waiting,sr.waiting_at,sr.activity,sr.activity_note,sr.activity_at,
     sr.read_cursor`;
 const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -160,6 +160,11 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
   for (const [col, type] of [['waiting', 'INTEGER'], ['waiting_at', 'TEXT'], ['activity', 'TEXT'],
     ['activity_note', 'TEXT'], ['activity_at', 'TEXT'], ['read_cursor', 'TEXT']]) {
     if (!sessionRoomCols.has(col)) db.exec(`ALTER TABLE session_rooms ADD COLUMN ${col} ${type}`);
+  }
+  // 창 정보(확인 요청 카드 [창으로]): 에이전트 프로세스 PID 와 창을 가진 프로세스 PID · 이름. join 때 CLI 가 보낸다(Windows 만)
+  const sessionCols = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
+  for (const [col, type] of [['agent_pid', 'INTEGER'], ['host_pid', 'INTEGER'], ['host_name', 'TEXT']]) {
+    if (!sessionCols.has(col)) db.exec(`ALTER TABLE sessions ADD COLUMN ${col} ${type}`);
   }
 
   const insertRoom = db.prepare('INSERT OR IGNORE INTO rooms(name) VALUES (?)');
@@ -306,7 +311,18 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
       note,
       activityAt,
       readCursor: row.read_cursor ?? null,
+      agentPid: row.agent_pid ?? null,
+      hostPid: row.host_pid ?? null,
+      hostName: row.host_name ?? null,
     };
+  }
+
+  // 세션 하나(이 방에 들어온 적 있는). 없으면 null
+  function getSession(room, id) {
+    requireRoom(room);
+    requireSessionId(id);
+    const row = sessionRow.get(room, id);
+    return row ? sessionView(row) : null;
   }
 
   // 읽음 위치: 이 세션이 이 방에서 받아 본 마지막 메시지 ID. 앞으로만 간다(옛 글을 다시 읽어도 뒤로 가지 않음)
@@ -352,7 +368,8 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     return { sessionId: row.id, from: row.from_name, status: sessionStatus(row).status, declaredIn };
   }
 
-  function joinSession(room, { model, sessionName, sessionId = null } = {}) {
+  // agentPid · hostPid · hostName: CLI 가 찾은 창 정보(없으면 null — 옛 CLI · Windows 아님 · 못 찾음). 다시 들어올 때 새로 주면 갱신한다
+  function joinSession(room, { model, sessionName, sessionId = null, agentPid = null, hostPid = null, hostName = null } = {}) {
     requireRoom(room);
     let id = sessionId;
     let from;
@@ -373,8 +390,10 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
     db.exec('BEGIN IMMEDIATE');
     try {
       if (sessionId === null) {
-        db.prepare('INSERT INTO sessions(id,model,session_name,from_name,created_at) VALUES (?,?,?,?,?)')
-          .run(id, model, sessionName, from, now);
+        db.prepare('INSERT INTO sessions(id,model,session_name,from_name,created_at,agent_pid,host_pid,host_name) VALUES (?,?,?,?,?,?,?,?)')
+          .run(id, model, sessionName, from, now, agentPid, hostPid, hostName);
+      } else if (hostPid !== null) {
+        db.prepare('UPDATE sessions SET agent_pid = ?, host_pid = ?, host_name = ? WHERE id = ?').run(agentPid, hostPid, hostName, id);
       }
       // 막 들어온 세션은 wait 를 걸기 전까지 읽고 쓰는 중이므로 waiting = 0(작업 중)에서 시작한다
       db.prepare(`INSERT INTO session_rooms(session_id,room,joined_at,last_seen_at,left_at,waiting,waiting_at)
@@ -541,7 +560,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
   return {
     dbPath, migration, listRooms, createRoom, deleteRoom, readMessages, getMessage, postMessage,
     addAttachment, readAttachment, listParticipants,
-    joinSession, heartbeatSession, setSessionActivity, leaveSession, listSessions, markRead, roomLeader,
+    joinSession, heartbeatSession, setSessionActivity, leaveSession, listSessions, getSession, markRead, roomLeader,
     close: () => db.close(),
   };
 }

@@ -250,6 +250,22 @@ export async function readRoomFile(room, name) {
   return fs.readFile(file);
 }
 
+// chat.mjs join 이 부모 프로세스 사슬(아래→위, [{ pid, name, hwnd, title }] — win/chain.ps1 출력)에서
+// 창을 가진 첫 조상(hostPid — Windows Terminal · VS Code · ChatGPT …)과 그 아래의 에이전트 프로세스(agentPid — claude · codex 등,
+// 모르는 이름이면 창 바로 아래 프로세스)를 고른다. 못 찾으면 null. Windows 전용이지만 순수 함수라 어디서나 시험할 수 있다
+const AGENT_EXES = new Set(['claude.exe', 'codex.exe', 'gemini.exe', 'aider.exe', 'cursor-agent.exe']);
+export function pickWindowOwner(chain) {
+  if (!Array.isArray(chain) || chain.length < 2) return null;
+  const hostIdx = chain.findIndex((p, i) => i > 0 && Number(p?.hwnd) > 0);
+  if (hostIdx < 0) return null;
+  const below = chain.slice(0, hostIdx);
+  const agent = below.findLast((p) => AGENT_EXES.has(String(p?.name ?? '').toLowerCase())) ?? below[below.length - 1];
+  const host = chain[hostIdx];
+  const num = (v) => (Number.isSafeInteger(Number(v)) && Number(v) > 0 ? Number(v) : null);
+  if (!num(agent?.pid) || !num(host?.pid)) return null;
+  return { agentPid: num(agent.pid), hostPid: num(host.pid), hostName: String(host.name ?? '').replace(/\.exe$/i, '').slice(0, 40) };
+}
+
 export function formatLocal(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;

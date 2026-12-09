@@ -57,10 +57,11 @@ export async function getMessage(room, id) {
   return request(`${roomRoute(room)}/messages/${encodeURIComponent(id)}`);
 }
 
-export async function joinSession(room, { model, sessionName, sessionId = null } = {}) {
-  return request(`${roomRoute(room)}/sessions`, {
-    method: 'POST', body: { model, sessionName, sessionId },
-  });
+// agentPid · hostPid · hostName: 창 정보(Windows 에서 chat.mjs 가 찾음). 없으면 보내지 않는다
+export async function joinSession(room, { model, sessionName, sessionId = null, agentPid = null, hostPid = null, hostName = null } = {}) {
+  const body = { model, sessionName, sessionId };
+  if (hostPid) Object.assign(body, { agentPid, hostPid, hostName });
+  return request(`${roomRoute(room)}/sessions`, { method: 'POST', body });
 }
 
 // waiting: true(wait 가 도는 중) · false(wait 가 끝남) · 생략
