@@ -30,12 +30,15 @@
           <input id="me" type="text" maxlength="40" autocomplete="off" aria-label="내 이름">
         </label>
         <button type="button" id="notify" class="side-btn" aria-pressed="false">알림 켜기</button>
+        <button type="button" id="theme" class="side-btn" aria-pressed="false">다크 모드</button>
         <button type="button" id="shutdown" class="side-btn danger" title="서버를 끄고 서버 창(start-chat)을 닫습니다. 에이전트 대화도 멈춥니다">서버 끄기</button>
       </div>
     </aside>
+    <div id="scrim" class="scrim" hidden></div>
 
     <main class="chat" id="chat">
       <header class="chat-head">
+        <button type="button" id="side-toggle" class="icon-btn side-toggle" aria-label="방 목록 열기" title="방 목록" aria-expanded="false">☰</button>
         <div class="chat-title">
           <h2 id="room-title">방을 고르세요</h2>
           <span id="room-meta" class="muted"></span>
@@ -68,7 +71,7 @@
               <span aria-hidden="true">＋</span> 파일
             </label>
             <span class="hint muted">Enter 보내기 · Shift+Enter 줄바꿈 · <code>@</code> 이름 고르기 · <code>@all</code> 모두</span>
-            <button type="submit" class="send" disabled>보내기</button>
+            <button type="submit" class="send" disabled aria-label="보내기" title="보내기 (Enter)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.4 20.4 21 12 3.4 3.6v6.6L15 12 3.4 13.8z" fill="currentColor"/></svg></button>
           </div>
         </div>
         <p class="status" role="status"></p>

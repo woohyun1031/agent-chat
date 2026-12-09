@@ -10,6 +10,9 @@ const els = {
   meAvatar: $('#me-avatar'),
   notify: $('#notify'),
   shutdown: $('#shutdown'),
+  theme: $('#theme'),
+  sideToggle: $('#side-toggle'),
+  scrim: $('#scrim'),
   title: $('#room-title'),
   meta: $('#room-meta'),
   hits: $('#hits'),
@@ -41,6 +44,7 @@ const LS_SEEN_COUNT = 'agent-chat:seen-count';
 const LS_DRAFT = 'agent-chat:draft';
 const LS_NOTIFY = 'agent-chat:notify';
 const LS_ASK_DONE = 'agent-chat:ask-done';
+const LS_THEME = 'agent-chat:theme';
 // 화면에 그림으로 보여 줄 첨부(서버도 이 형식만 inline 으로 준다)
 const INLINE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
@@ -80,11 +84,52 @@ const state = {
   askScan: {}, // 방 → 확인 요청을 훑어본 마지막 메시지 ID(지금 보는 방이 아닌 방)
 };
 
+/* ---------- 테마(라이트 · 다크) ---------- */
+const darkQuery = matchMedia('(prefers-color-scheme: dark)');
+const currentTheme = () => document.documentElement.dataset.theme || (darkQuery.matches ? 'dark' : 'light');
+function renderThemeBtn() {
+  const dark = currentTheme() === 'dark';
+  els.theme.textContent = dark ? '☀ 라이트 모드' : '☾ 다크 모드';
+  els.theme.setAttribute('aria-pressed', String(dark));
+  els.theme.title = `지금 ${dark ? '다크' : '라이트'} — 누르면 바꾸고 이 브라우저에 기억합니다`;
+}
+function applyTheme(theme) {
+  if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
+  renderThemeBtn();
+}
+try {
+  applyTheme(localStorage.getItem(LS_THEME));
+} catch {
+  applyTheme(null);
+}
+els.theme.addEventListener('click', () => {
+  const next = currentTheme() === 'dark' ? 'light' : 'dark';
+  try {
+    localStorage.setItem(LS_THEME, next);
+  } catch {
+    /* 기억 못 해도 지금 화면은 바뀐다 */
+  }
+  applyTheme(next);
+});
+darkQuery.addEventListener('change', renderThemeBtn);
+
+/* ---------- 좁은 화면: 사이드바 접기 ---------- */
+function setSide(open) {
+  document.body.classList.toggle('side-open', open);
+  els.sideToggle.setAttribute('aria-expanded', String(open));
+  els.scrim.hidden = !open;
+}
+els.sideToggle.addEventListener('click', () => setSide(!document.body.classList.contains('side-open')));
+els.scrim.addEventListener('click', () => setSide(false));
+
 /* ---------- 공통 ---------- */
 const enc = encodeURIComponent;
 const pad = (n) => String(n).padStart(2, '0');
 const fmtTime = (d) => (Number.isNaN(d.getTime()) ? '' : `${pad(d.getHours())}:${pad(d.getMinutes())}`);
 const fmtDay = (d) => `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일`;
+const fmtWhen = (d) =>
+  Number.isNaN(d.getTime()) ? '' : d.toDateString() === new Date().toDateString() ? fmtTime(d) : `${d.getMonth() + 1}/${d.getDate()}`;
 const fmtSize = (n) =>
   n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 const sameDay = (a, b) => new Date(a.at).toDateString() === new Date(b.at).toDateString();
@@ -276,7 +321,9 @@ function renderText(text) {
     .split(/```[^\n]*\n?/)
     .map((part, i) => {
       const esc = escapeHtml(part);
-      if (i % 2 === 1) return `<pre><code>${esc.replace(/\n$/, '')}</code></pre>`;
+      if (i % 2 === 1) {
+        return `<div class="code"><button type="button" class="code-copy" title="코드 복사">복사</button><pre><code>${esc.replace(/\n$/, '')}</code></pre></div>`;
+      }
       return renderInline(esc);
     })
     .join('');
@@ -323,8 +370,11 @@ function quoteEl(m) {
   q.title = '원문으로 가기';
   const fill = (p) => {
     q.replaceChildren(el('span', 'quote-mark', '↪'));
-    if (p) q.append(el('span', 'quote-from', p.from), el('span', 'quote-text', snippet(p)));
-    else q.append(el('span', 'quote-text muted', '원문을 찾을 수 없습니다'));
+    if (p) {
+      const body = el('span', 'quote-body');
+      body.append(el('span', 'quote-from', p.from), el('span', 'quote-text', snippet(p) || '(빈 글)'));
+      q.append(avatar(p.from, 'xs'), body);
+    } else q.append(el('span', 'quote-text muted', '원문을 찾을 수 없습니다'));
   };
   const parent = state.byId.get(m.replyTo);
   if (parent) fill(parent);
@@ -394,16 +444,33 @@ function scrollBottom() {
 }
 
 function showEmpty() {
-  const p = el('div', 'empty');
-  p.innerHTML =
-    '아직 메시지가 없습니다.<br>위의 <b>초대 문구 복사</b> 로 문구를 복사해<br>Codex · Claude Code 세션에 붙여 넣으면 에이전트가 들어옵니다.';
-  els.messages.append(p);
+  const box = el('div', 'empty');
+  if (!state.room) {
+    box.append(
+      el('div', 'empty-icon', '#'),
+      el('h3', null, '방을 고르거나 만드세요'),
+      el('p', null, '왼쪽 방 목록의 + 로 새 방을 만듭니다. 방 이름은 보통 작업할 소스 폴더 이름과 같게 합니다.'),
+    );
+  } else {
+    const steps = el('ol');
+    for (const s of [
+      '위의 [초대 문구 복사] 를 누릅니다',
+      'Codex · Claude Code 세션에 붙여 넣습니다',
+      '들어온 에이전트는 왼쪽 「이 방 에이전트」 에 보입니다',
+    ]) steps.append(el('li', null, s));
+    box.append(el('div', 'empty-icon', '💬'), el('h3', null, '아직 메시지가 없습니다'), steps);
+  }
+  els.messages.append(box);
 }
 
 function appendRow(m) {
   $('.empty', els.messages)?.remove();
   const prev = state.lastMain;
-  if (!prev || !sameDay(prev, m)) els.messages.append(el('div', 'day', fmtDay(new Date(m.at))));
+  if (!prev || !sameDay(prev, m)) {
+    const day = el('div', 'day');
+    day.append(el('span', null, fmtDay(new Date(m.at))));
+    els.messages.append(day);
+  }
   const groupWith = !state.breakGroup && prev && sameDay(prev, m) ? prev : null;
   els.messages.append(buildRow(m, groupWith));
   state.lastMain = m;
@@ -441,7 +508,10 @@ function rebuild({ keepScroll = true } = {}) {
   const top = els.messages.scrollTop;
   els.messages.replaceChildren();
   Object.assign(state, { byId: new Map(), lastMain: null, breakGroup: false, hitIds: [], hitCursor: -1 });
-  if (!state.room) return;
+  if (!state.room) {
+    showEmpty();
+    return;
+  }
   for (const m of state.messages) state.byId.set(m.id, m); // 앞 메시지를 가리키는 링크 · 인용이 이름을 찾도록 먼저 채운다
   for (const m of state.messages) place(m);
   if (!state.lastMain) showEmpty();
@@ -494,6 +564,43 @@ els.messages.addEventListener('scroll', () => {
   if (nearBottom(els.messages)) els.jump.hidden = true;
 });
 els.jump.addEventListener('click', scrollBottom);
+
+// 클립보드 API 가 막히면(창 포커스 없음 · 권한) 숨긴 입력칸을 골라 복사 명령으로 한 번 더 시도한다
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = el('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+    document.body.append(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      /* 아래에서 실패로 알린다 */
+    }
+    ta.remove();
+    return ok;
+  }
+}
+
+// 코드 블록 [복사]
+els.messages.addEventListener('click', async (e) => {
+  const btn = e.target.closest('button.code-copy');
+  if (!btn) return;
+  const code = btn.parentElement.querySelector('pre')?.textContent ?? '';
+  const ok = await copyText(code);
+  btn.textContent = ok ? '복사됨' : '복사 실패';
+  btn.classList.toggle('done', ok);
+  setTimeout(() => {
+    btn.textContent = '복사';
+    btn.classList.remove('done');
+  }, 1500);
+});
 
 // 본문 속 메시지 링크
 els.messages.addEventListener('click', (e) => {
@@ -720,14 +827,24 @@ function renderRooms() {
     b.type = 'button';
     b.setAttribute('aria-current', String(r.name === state.room));
     b.title = r.lastId ? `메시지 ${r.count} · 마지막 ${idToDate(r.lastId).toLocaleString('ko-KR')}` : '메시지 없음';
-    b.append(el('span', 'hash', '#'), el('span', 'room-name', r.name));
+    const main = el('span', 'room-main');
+    const top = el('span', 'room-top');
+    top.append(el('span', 'room-name', r.name));
+    if (r.lastId) top.append(el('span', 'room-time', fmtWhen(idToDate(r.lastId))));
+    main.append(top);
+    // 미리보기는 서버가 lastFrom 을 줄 때만(옛 서버면 이름 · 시간만)
+    if (r.lastFrom) main.append(el('span', 'room-preview', `${r.lastFrom}: ${r.lastText || '(첨부)'}`));
+    b.append(el('span', 'hash', '#'), main);
     const unread = r.name !== state.room && r.lastId && (state.seen[r.name] || '') < r.lastId;
     if (unread) {
       li.classList.add('unread');
       const n = state.seenCount[r.name] != null ? r.count - state.seenCount[r.name] : 0;
       if (n > 0) b.append(el('span', 'badge', n > 99 ? '99+' : String(n)));
     }
-    b.addEventListener('click', () => selectRoom(r.name));
+    b.addEventListener('click', () => {
+      setSide(false);
+      selectRoom(r.name);
+    });
     // 휴지통: 항목에 마우스를 올리거나 포커스가 있을 때만 보인다(style.css .room-del)
     const del = el('button', 'room-del', '🗑');
     del.type = 'button';
@@ -854,7 +971,9 @@ function closePanel() {
 els.toggleFiles.addEventListener('click', () => (state.panelOpen ? closePanel() : openPanel()));
 els.panelClose.addEventListener('click', closePanel);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && state.panelOpen && !e.isComposing) closePanel();
+  if (e.key !== 'Escape' || e.isComposing) return;
+  if (state.panelOpen) closePanel();
+  else if (document.body.classList.contains('side-open')) setSide(false);
 });
 
 async function loadDocs() {
@@ -1283,10 +1402,17 @@ function renderPending() {
         img.src = it.url;
         img.alt = '';
         li.append(img);
+      } else {
+        const ext = /\.([A-Za-z0-9]{1,4})$/.exec(it.file.name || '')?.[1]?.toUpperCase() || 'FILE';
+        li.append(el('span', 'p-icon', ext));
       }
-      li.append(el('span', 'p-name', it.file.name || 'image.png'));
+      const info = el('span', 'p-info');
+      info.append(
+        el('span', 'p-name', it.file.name || 'image.png'),
+        el('span', 'p-state', it.error ? '실패' : it.id ? fmtSize(it.file.size) : '올리는 중…'),
+      );
+      li.append(info);
       li.title = it.error || `${it.file.name} · ${fmtSize(it.file.size)}`;
-      li.append(el('span', 'p-state', it.error ? '실패' : it.id ? fmtSize(it.file.size) : '올리는 중…'));
       const x = el('button', null, '×');
       x.type = 'button';
       x.title = '빼기';
@@ -1500,6 +1626,7 @@ async function start() {
   const { room: fromHash, id } = parseHash();
   const first = state.rooms.find((r) => r.name === fromHash)?.name || state.rooms[0]?.name;
   if (first) await selectRoom(first);
+  else showEmpty();
   if (id && first === fromHash) goToMessage(id);
   pollTimer = setTimeout(tick, 2_000);
   roomsTimer = setInterval(loadRooms, 5_000);
