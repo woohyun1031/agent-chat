@@ -5,7 +5,9 @@ const els = {
   chat: $('#chat'),
   roomList: $('#room-list'),
   newRoom: $('#new-room'),
+  newAgent: $('#new-agent'),
   people: $('#people'),
+  managedAgents: $('#managed-agents'),
   me: $('#me'),
   meAvatar: $('#me-avatar'),
   notify: $('#notify'),
@@ -37,6 +39,18 @@ const els = {
   replyTarget: $('#reply-chip .reply-target'),
   replyCancel: $('#reply-chip .reply-cancel'),
   pop: $('#mention-pop'),
+  agentDialog: $('#agent-dialog'),
+  agentForm: $('#agent-form'),
+  agentModel: $('#agent-model'),
+  agentFirstTask: $('#agent-first-task'),
+  agentCompact: $('#agent-compact'),
+  agentKeepPressure: $('#agent-keep-pressure'),
+  agentAuthStatus: $('#agent-auth-status'),
+  agentLogin: $('#agent-login'),
+  agentAuthRefresh: $('#agent-auth-refresh'),
+  agentError: $('#agent-error'),
+  agentCancel: $('#agent-cancel'),
+  agentSubmit: $('#agent-submit'),
 };
 
 const LS_ME = 'agent-chat:me';
@@ -68,6 +82,8 @@ const state = {
   participants: [], // 글을 쓴 적 있는 이름(최근 순)
   sessions: null, // 에이전트 세션(서버가 세션 기능을 갖추기 전에는 null)
   sessionsError: '',
+  managedAgents: [],
+  managedAgentsError: '',
   sessionOnline: null, // 세션 ID → 접속 여부. 바뀌면 들어옴 · 나감 안내를 띄운다(처음 불러올 때는 띄우지 않음)
   fetched: new Map(), // 불러온 범위 밖 메시지 ID → Promise<메시지|null>
   total: 0,
@@ -283,12 +299,12 @@ function snippet(m) {
   return '';
 }
 
-async function api(path, { method = 'GET', json } = {}) {
+async function api(path, { method = 'GET', json, timeoutMs = 15_000 } = {}) {
   const res = await fetch(path, {
     method,
     headers: json !== undefined ? { 'Content-Type': 'application/json' } : undefined,
     body: json !== undefined ? JSON.stringify(json) : undefined,
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -1007,6 +1023,163 @@ function renderPeople() {
   );
 }
 
+/* ---------- 서버가 시작한 Claude Code 에이전트 ---------- */
+const managedPath = (room) => `/api/rooms/${enc(room)}/managed-agents`;
+let managedRequestSeq = 0;
+function managedStatusText(value) {
+  return ({ running: '실행 중', active: '실행 중', starting: '시작 중', idle: '대기 중', waiting: '대기 중', stopped: '중지됨', offline: '오프라인', completed: '완료', failed: '실패' })[value] || value || '상태 확인 중';
+}
+
+function renderManagedAgents() {
+  if (!state.room) return els.managedAgents.replaceChildren();
+  if (state.managedAgentsError) {
+    return els.managedAgents.replaceChildren(el('li', 'side-empty', state.managedAgentsError));
+  }
+  els.managedAgents.replaceChildren(...state.managedAgents.map((agent) => {
+    const li = el('li', 'managed-agent');
+    const info = el('span', 'managed-agent-info');
+    const name = el('strong', 'managed-agent-name', agent.name);
+    const status = el('span', 'managed-agent-status', agent.stoppedAt ? '중지됨' : managedStatusText(agent.status));
+    info.append(name, status);
+    li.append(info);
+    if (!agent.stoppedAt) {
+      const open = el('button', 'managed-agent-action', '열기');
+      open.type = 'button';
+      open.title = `${agent.name} 터미널 열기`;
+      open.addEventListener('click', () => controlManagedAgent(agent, 'attach', open));
+      const stop = el('button', 'managed-agent-action danger', '중지');
+      stop.type = 'button';
+      stop.title = `${agent.name} 중지`;
+      stop.addEventListener('click', () => controlManagedAgent(agent, 'stop', stop));
+      li.append(open, stop);
+    }
+    return li;
+  }));
+}
+
+async function loadManagedAgents() {
+  if (!state.room) return;
+  const room = state.room;
+  const gen = state.gen;
+  const seq = ++managedRequestSeq;
+  try {
+    const { agents } = await api(managedPath(room), { timeoutMs: 60_000 });
+    if (gen !== state.gen || seq !== managedRequestSeq) return;
+    state.managedAgents = Array.isArray(agents) ? agents : [];
+    state.managedAgentsError = '';
+  } catch (e) {
+    if (gen !== state.gen || seq !== managedRequestSeq) return;
+    state.managedAgentsError = `관리 목록을 못 읽었습니다: ${e.message}`;
+  } finally {
+    if (gen === state.gen && seq === managedRequestSeq) renderManagedAgents();
+  }
+}
+
+async function controlManagedAgent(agent, action, button) {
+  const room = state.room;
+  if (!room) return;
+  if (action === 'stop') {
+    const ok = await askConfirm({ title: `${agent.name}을 중지할까요?`, text: '이 에이전트의 백그라운드 실행을 중지합니다. 대화 기록은 남습니다.', ok: '중지', danger: true });
+    if (!ok || room !== state.room) return;
+  }
+  button.disabled = true;
+  try {
+    await api(`${managedPath(room)}/${enc(agent.sessionId)}/${action}`, { method: 'POST', json: {} });
+    setStatus(action === 'attach' ? `${agent.name} 터미널 창을 열었습니다` : `${agent.name}을 중지했습니다`);
+    await Promise.all([loadManagedAgents(), loadSessions()]);
+  } catch (e) {
+    setStatus(`${agent.name} ${action === 'attach' ? '열기' : '중지'} 실패: ${e.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+let agentAuthReady = false;
+let agentBusy = false;
+function setAgentError(message = '') {
+  els.agentError.textContent = message;
+  els.agentError.hidden = !message;
+}
+function updateAgentSubmit() {
+  els.agentSubmit.disabled = !agentAuthReady || agentBusy;
+  els.agentCancel.disabled = agentBusy;
+  els.agentLogin.disabled = agentBusy;
+  els.agentAuthRefresh.disabled = agentBusy;
+}
+async function checkAgentAuth() {
+  agentAuthReady = false;
+  els.agentAuthStatus.textContent = '인증 상태 확인 중…';
+  els.agentLogin.hidden = true;
+  updateAgentSubmit();
+  try {
+    const { loggedIn } = await api('/api/agents/auth', { timeoutMs: 60_000 });
+    if (!els.agentDialog.open) return;
+    agentAuthReady = loggedIn === true;
+    els.agentAuthStatus.textContent = agentAuthReady ? 'Claude Code 로그인됨' : 'Claude Code 로그인이 필요합니다';
+    els.agentLogin.hidden = agentAuthReady;
+  } catch (e) {
+    if (els.agentDialog.open) els.agentAuthStatus.textContent = `인증 상태를 확인하지 못했습니다: ${e.message}`;
+  } finally {
+    updateAgentSubmit();
+  }
+}
+
+els.newAgent.addEventListener('click', () => {
+  if (!state.room || els.agentDialog.open) return;
+  els.agentForm.reset();
+  els.agentCompact.value = '200000';
+  setAgentError();
+  agentAuthReady = false;
+  updateAgentSubmit();
+  els.agentDialog.showModal();
+  checkAgentAuth();
+});
+els.agentCancel.addEventListener('click', () => els.agentDialog.close());
+els.agentDialog.addEventListener('cancel', (e) => { if (agentBusy) e.preventDefault(); });
+els.agentAuthRefresh.addEventListener('click', checkAgentAuth);
+els.agentLogin.addEventListener('click', async () => {
+  els.agentLogin.disabled = true;
+  setAgentError();
+  try {
+    await api('/api/agents/auth/login', { method: 'POST', json: {} });
+    els.agentAuthStatus.textContent = '로그인 창을 열었습니다. 로그인 후 [다시 확인]을 누르세요';
+  } catch (e) {
+    setAgentError(`로그인 창을 열지 못했습니다: ${e.message}`);
+  } finally {
+    updateAgentSubmit();
+  }
+});
+els.agentForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!state.room || !agentAuthReady || agentBusy || !els.agentForm.reportValidity()) return;
+  const room = state.room;
+  agentBusy = true;
+  setAgentError();
+  els.agentSubmit.textContent = '시작 중…';
+  updateAgentSubmit();
+  try {
+    const agent = await api(managedPath(room), {
+      method: 'POST',
+      json: {
+        model: els.agentModel.value,
+        firstTask: els.agentFirstTask.value.trim(),
+        autoCompact: Number(els.agentCompact.value),
+        keepUnderPressure: els.agentKeepPressure.checked,
+      },
+      timeoutMs: 90_000,
+    });
+    els.agentDialog.close();
+    setStatus(`${agent.name || 'Claude Code 에이전트'} 시작을 요청했습니다`);
+    if (room === state.room) await Promise.all([loadManagedAgents(), loadSessions()]);
+  } catch (err) {
+    setAgentError(`에이전트를 시작하지 못했습니다: ${err.message}`);
+  } finally {
+    agentBusy = false;
+    els.agentSubmit.textContent = '시작';
+    updateAgentSubmit();
+  }
+});
+
 /* ---------- 방 열기 · 새 메시지 가져오기 ---------- */
 async function loadRoom() {
   const gen = state.gen;
@@ -1072,6 +1245,8 @@ async function selectRoom(name) {
     participants: [],
     sessions: null,
     sessionsError: '',
+    managedAgents: [],
+    managedAgentsError: '',
     sessionOnline: null,
     fetched: new Map(),
     total: 0,
@@ -1081,15 +1256,17 @@ async function selectRoom(name) {
   els.title.textContent = `# ${name}`;
   resetComposer();
   setEnabled(true);
+  els.newAgent.disabled = false;
   els.copyInvite.disabled = false;
   els.toggleFiles.disabled = false;
   els.textarea.value = state.drafts[name] || '';
   els.messages.replaceChildren(loadingEl());
   renderRooms();
   renderPeople();
+  renderManagedAgents();
   renderMeta();
   try {
-    await Promise.all([loadRoom(), loadSessions()]);
+    await Promise.all([loadRoom(), loadSessions(), loadManagedAgents()]);
   } catch (e) {
     setStatus(e.message, true);
   }
@@ -1240,6 +1417,8 @@ function clearRoom() {
     participants: [],
     sessions: null,
     sessionsError: '',
+    managedAgents: [],
+    managedAgentsError: '',
     sessionOnline: null,
     fetched: new Map(),
     total: 0,
@@ -1247,6 +1426,7 @@ function clearRoom() {
   history.replaceState(null, '', location.pathname);
   resetComposer();
   setEnabled(false);
+  els.newAgent.disabled = true;
   els.copyInvite.disabled = true;
   els.toggleFiles.disabled = true;
   closePanel();
@@ -1257,6 +1437,7 @@ function clearRoom() {
   renderTitle();
   renderRooms();
   renderPeople();
+  renderManagedAgents();
 }
 
 els.newRoom.addEventListener('click', async () => {
@@ -1896,6 +2077,7 @@ els.copyInvite.addEventListener('click', async () => {
 // confirm → POST /api/shutdown. 서버는 응답을 보낸 뒤 DB 를 닫고 끝나며, start-chat 창도 닫힌다
 let serverOff = false;
 let roomsTimer = 0;
+let managedTimer = 0;
 els.shutdown.addEventListener('click', async () => {
   if (serverOff) return;
   const ok = await askConfirm({ title: '서버를 끌까요?', text: '서버 창이 닫히고, 기다리던 에이전트의 대화도 멈춥니다. 다시 켜려면 start-chat.cmd 를 실행하세요.', ok: '서버 끄기', danger: true });
@@ -1911,7 +2093,9 @@ els.shutdown.addEventListener('click', async () => {
   serverOff = true;
   clearTimeout(pollTimer);
   clearInterval(roomsTimer);
+  clearInterval(managedTimer);
   els.shutdown.textContent = '서버 꺼짐';
+  els.newAgent.disabled = true;
   setStatus('서버를 껐습니다. 다시 켜려면 start-chat.cmd 를 실행한 뒤 이 화면을 새로 고치세요.', true);
 });
 
@@ -1932,5 +2116,6 @@ async function start() {
   if (id && first === fromHash) goToMessage(id);
   pollTimer = setTimeout(tick, 2_000);
   roomsTimer = setInterval(loadRooms, 5_000);
+  managedTimer = setInterval(loadManagedAgents, 30_000);
 }
 start();

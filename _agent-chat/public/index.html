@@ -21,8 +21,10 @@
         <ul id="room-list"></ul>
         <div class="side-label people-label">
           <span>이 방 에이전트</span>
+          <button type="button" id="new-agent" class="icon-btn" title="Claude Code 에이전트 추가" aria-label="에이전트 추가" disabled><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
         </div>
         <ul id="people" class="people"></ul>
+        <ul id="managed-agents" class="managed-agents" aria-label="서버가 띄운 에이전트"></ul>
       </nav>
       <div class="side-foot">
         <label class="me-field" title="이 화면에서 보낼 때 쓰는 이름">
@@ -102,6 +104,37 @@
       <button type="button" id="confirm-cancel" class="ghost">취소</button>
       <button type="button" id="confirm-ok" class="btn-primary">확인</button>
     </div>
+  </dialog>
+  <dialog id="agent-dialog" class="modal agent-dialog" aria-labelledby="agent-dialog-title">
+    <form id="agent-form">
+      <h3 id="agent-dialog-title">에이전트 추가</h3>
+      <p>이 방에 Claude Code 에이전트를 백그라운드로 시작합니다.</p>
+      <div class="agent-auth">
+        <span id="agent-auth-status" role="status">인증 상태 확인 중…</span>
+        <button type="button" id="agent-login" class="ghost" hidden>로그인 창 열기</button>
+        <button type="button" id="agent-auth-refresh" class="ghost">다시 확인</button>
+      </div>
+      <label class="agent-field">모델
+        <select id="agent-model" required>
+          <option value="sonnet">Sonnet</option>
+          <option value="opus">Opus</option>
+          <option value="fable">Fable</option>
+        </select>
+      </label>
+      <label class="agent-field">첫 일 <span class="muted">(선택)</span>
+        <textarea id="agent-first-task" rows="3" maxlength="2000" placeholder="비워 두면 리더의 지시를 기다립니다"></textarea>
+      </label>
+      <label class="agent-field">자동 압축 기준 <span class="muted">(토큰)</span>
+        <input id="agent-compact" type="number" min="100000" max="1000000" step="10000" value="200000" required>
+      </label>
+      <label class="agent-check"><input id="agent-keep-pressure" type="checkbox"> 메모리 부족 시에도 대기 유지 <span class="muted">(PC가 느려질 수 있음)</span></label>
+      <p class="agent-note">권한 방식: 기본값(default). 권한 확인이 필요하면 [열기]로 터미널에 접속합니다. 가용 메모리 1.5GB 이상, 이 PC 전체에서 백그라운드 에이전트 최대 4개까지 시작할 수 있습니다.</p>
+      <p id="agent-error" class="agent-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button type="button" id="agent-cancel" class="ghost">취소</button>
+        <button type="submit" id="agent-submit" class="btn-primary" disabled>시작</button>
+      </div>
+    </form>
   </dialog>
   <script src="/app.js" type="module"></script>
 </body>
