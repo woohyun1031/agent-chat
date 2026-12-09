@@ -149,6 +149,16 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
       message_id TEXT REFERENCES messages(id)
     );
     CREATE INDEX IF NOT EXISTS attachments_message ON attachments(message_id);
+    CREATE TABLE IF NOT EXISTS managed_agents (
+      session_id TEXT PRIMARY KEY,
+      room TEXT NOT NULL REFERENCES rooms(name) ON DELETE CASCADE,
+      bg_id TEXT NOT NULL,
+      model TEXT NOT NULL,
+      name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      stopped_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS managed_agents_room ON managed_agents(room, created_at);
   `);
   // 이전 버전의 로컬 DB는 messages.session_id 열이 없다. 기존 행을 지우지 않고 추가한다.
   if (!db.prepare('PRAGMA table_info(messages)').all().some((column) => column.name === 'session_id')) {
@@ -568,10 +578,37 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath() } = {}) 
       .map(({ from, at, id }) => ({ from, at, id }));
   }
 
+  function managedView(row) {
+    return row && { sessionId: row.session_id, bgId: row.bg_id, model: row.model, name: row.name,
+      createdAt: row.created_at, stoppedAt: row.stopped_at };
+  }
+  function listManagedAgents(room) {
+    requireRoom(room);
+    return db.prepare('SELECT * FROM managed_agents WHERE room = ? ORDER BY created_at DESC').all(room).map(managedView);
+  }
+  function getManagedAgent(room, sessionId) {
+    requireRoom(room);
+    return managedView(db.prepare('SELECT * FROM managed_agents WHERE room = ? AND session_id = ?').get(room, sessionId));
+  }
+  function addManagedAgent(room, { sessionId, bgId, model, name }) {
+    requireRoom(room);
+    const now = new Date().toISOString();
+    db.prepare('INSERT INTO managed_agents(session_id,room,bg_id,model,name,created_at) VALUES (?,?,?,?,?,?)')
+      .run(sessionId, room, bgId, model, name, now);
+    return getManagedAgent(room, sessionId);
+  }
+  function stopManagedAgent(room, sessionId) {
+    requireRoom(room);
+    db.prepare('UPDATE managed_agents SET stopped_at = ? WHERE room = ? AND session_id = ?')
+      .run(new Date().toISOString(), room, sessionId);
+    return getManagedAgent(room, sessionId);
+  }
+
   return {
     dbPath, migration, listRooms, createRoom, deleteRoom, readMessages, getMessage, postMessage,
     addAttachment, readAttachment, listParticipants,
     joinSession, heartbeatSession, setSessionActivity, leaveSession, listSessions, getSession, markRead, roomLeader,
+    listManagedAgents, getManagedAgent, addManagedAgent, stopManagedAgent,
     close: () => db.close(),
   };
 }

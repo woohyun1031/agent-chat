@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { createManagedAgents } from './managed-agents.mjs';
 import {
   ChatError, MAX_TEXT, ROOT, USER_NAME, USER_NAME_LOCKED, listRoomFiles, readRoomFile, validFrom, validId, validRoomName,
 } from './lib.mjs';
@@ -34,6 +35,8 @@ const storeUrl = process.env.AGENT_CHAT_STORE
   : new URL('./db.mjs', import.meta.url).href;
 const { openStore } = await import(storeUrl);
 const store = await openStore();
+const managedAgents = createManagedAgents({ store, chatCli: path.join(HERE, 'chat.mjs'),
+  repoRoot: path.resolve(HERE, '..'), roomRoot: ROOT });
 
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -242,6 +245,16 @@ async function handle(req, res) {
     });
   }
 
+  // The browser may check Claude authentication and open an interactive login window.
+  if (parts[1] === 'agents' && parts[2] === 'auth') {
+    if (parts.length === 3 && req.method === 'GET') return send(res, 200, await managedAgents.auth());
+    if (parts.length === 4 && parts[3] === 'login' && req.method === 'POST') {
+      if (!origin) throw new ChatError(403, '로그인은 채팅 화면에서만 시작할 수 있습니다');
+      await readJson(req);
+      return send(res, 200, managedAgents.login());
+    }
+  }
+
   // POST /api/shutdown → { ok: true } 를 보낸 뒤 DB 를 닫고 종료 코드 0 으로 끝난다(start-chat.cmd 창도 닫힌다)
   // 화면 전용: Origin 이 이 서버여야 하고(브라우저만 붙인다) JSON 이어야 한다 — CLI · 다른 사이트 폼 전송은 끌 수 없다
   if (req.method === 'POST' && parts.length === 2 && parts[1] === 'shutdown') {
@@ -281,6 +294,23 @@ async function handle(req, res) {
 
   if (parts[1] === 'rooms' && parts.length >= 4) {
     const room = roomParam(parts[2]);
+
+    // Only same-origin browser controls can start, attach or stop a managed Claude process.
+    if (parts[3] === 'managed-agents') {
+      if (parts.length === 4 && req.method === 'GET') {
+        return send(res, 200, { agents: await managedAgents.list(room) });
+      }
+      if (parts.length === 4 && req.method === 'POST') {
+        if (!origin) throw new ChatError(403, '에이전트 추가는 채팅 화면에서만 할 수 있습니다');
+        return send(res, 201, await managedAgents.start(room, await readJson(req)));
+      }
+      if (parts.length === 6 && req.method === 'POST' && ['attach', 'stop'].includes(parts[5])) {
+        if (!origin) throw new ChatError(403, '에이전트 제어는 채팅 화면에서만 할 수 있습니다');
+        await readJson(req);
+        const id = sessionParam(decode(parts[4]));
+        return send(res, 200, parts[5] === 'attach' ? managedAgents.attach(room, id) : await managedAgents.stop(room, id));
+      }
+    }
 
     // GET · POST /api/rooms/:room/messages
     if (parts.length === 4 && parts[3] === 'messages') {
