@@ -40,9 +40,7 @@ const managedAgents = createManagedAgents({ store, chatCli: path.join(HERE, 'cha
   repoRoot: path.resolve(HERE, '..'), roomRoot: ROOT });
 
 const STATIC = {
-  '/': ['index.html', 'text/html; charset=utf-8'],
-  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  '/style.css': ['style.css', 'text/css; charset=utf-8'],
+  '/': ['index.html', 'text/html; charset=utf-8'], // 화면은 web 빌드 결과 — 나머지는 아래 /assets/
 };
 // 빌드된 화면의 /assets/<이름>. 이름은 한 단계 · 점으로 시작하지 않음(경로 탈출 차단), 형식은 아래 표만
 const ASSET_NAME = /^[\w-][\w.-]*$/;
