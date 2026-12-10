@@ -1,10 +1,38 @@
 // 이 방 에이전트: 상태 점 5종(대기 중 · 작업 중 · 확인 대기 · 응답 없음 · 나감) · 부제 · [창으로]. 누르면 입력창에 @이름
+import { useState } from 'react';
 import type { Session } from '../../api/types.ts';
 import { isOnline, STATUS_ORDER, statusOf, statusText } from '../../lib/status.ts';
+import { removeOffline } from '../../store/actions.ts';
 import { emit } from '../../store/bus.ts';
 import { useApp } from '../../store/state.ts';
 import { Avatar } from '../Avatar.tsx';
 import { FocusButton } from '../FocusButton.tsx';
+import { Icon } from '../Icon.tsx';
+
+// [×] 목록에서 지우기 — 나감 줄만. 누르는 동안 잠근다(s 가 없으면 이 방의 나감 모두)
+export function RemoveOfflineButton({ room, session, className, label, hidden }: {
+  room: string | null; session: Session | null; className: string; label: string; hidden?: boolean;
+}) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <button
+      type="button" id={session ? undefined : 'clear-offline'} className={className} hidden={hidden} disabled={busy}
+      title={label} aria-label={label}
+      onClick={async (e) => {
+        e.stopPropagation();
+        if (!room) return;
+        setBusy(true);
+        try {
+          await removeOffline(room, session);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <Icon name="x" size={session ? 15 : 16} />
+    </button>
+  );
+}
 
 // 같은 이름으로 다시 참여하면 세션이 여럿 생긴다 — 이름마다 하나(접속 중 · 최근 것)만.
 // 순서: 확인 대기 → 응답 없음 → 작업 중 → 대기 중 → 나감, 같은 상태끼리는 최근 확인 순
@@ -51,6 +79,9 @@ export function PeopleList() {
               </span>
             </button>
             {s.hostPid && !focusOff && <FocusButton room={room} session={s} className="person-win" />}
+            {st === 'offline' && (
+              <RemoveOfflineButton room={room} session={s} className="person-del" label={`${s.from} 를 목록에서 지웁니다(글 · 임무는 그대로, 다시 들어오면 다시 보임)`} />
+            )}
           </li>
         );
       })

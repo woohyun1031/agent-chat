@@ -159,6 +159,16 @@ function applySessions(list: Session[], rest: Omit<SessionsResponse, 'sessions'>
   });
 }
 
+// 목록에서 지운 세션을 바로 뺀다(다음 조회를 기다리지 않게). 서버도 이제 빼고 준다
+export function dropSessions(ids: readonly string[]): void {
+  const s = store.get();
+  if (!s.sessions || !s.room) return;
+  const gone = new Set(ids);
+  const list = s.sessions.filter((x) => !gone.has(x.id));
+  sessionCache.set(s.room, { at: Date.now(), list });
+  store.set({ sessions: list });
+}
+
 export async function loadSessions(): Promise<void> {
   const { gen, room } = store.get();
   if (!room) return;

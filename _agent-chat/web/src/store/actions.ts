@@ -8,7 +8,7 @@ import { isOnline } from '../lib/status.ts';
 import { LS_DRAFT, LS_SEEN, LS_SEEN_COUNT, lsSet } from '../lib/storage.ts';
 import { emit } from './bus.ts';
 import { askConfirm } from './confirm.ts';
-import { cachedSessions, clearRoom, loadRooms, selectRoom, setStatus, stopPolling } from './poller.ts';
+import { cachedSessions, clearRoom, dropSessions, loadRooms, loadSessions, selectRoom, setStatus, stopPolling } from './poller.ts';
 import { store } from './state.ts';
 
 /* ---------- 좁은 화면: 사이드바 접기 ---------- */
@@ -95,6 +95,22 @@ export async function shutdownServer(): Promise<boolean> {
   store.set({ serverOff: true });
   setStatus('서버를 껐습니다. 다시 켜려면 start-chat.cmd 를 실행한 뒤 이 화면을 새로 고치세요.', true);
   return true;
+}
+
+/* ---------- 나간 에이전트를 '이 방 에이전트' 목록에서 지우기 ----------
+ * 나감인 것만(서버도 다시 검사해 아니면 409). 글 · 임무는 그대로이고 다시 들어오면 다시 보이므로 확인 창은 띄우지 않는다.
+ * s 가 없으면 이 방의 나감 모두. 기준 · 범위: 에이전트 대화방 고도화/응답 없는 에이전트 지우기 — 기준·범위 안.md */
+export async function removeOffline(room: string, s: Session | null): Promise<void> {
+  try {
+    const path = s ? ep.sessionRemove(room, s.id) : ep.sessionsRemoveOffline(room);
+    const { removed } = await api<{ removed: string[] }>(path, { method: 'POST', json: {} });
+    if (room !== store.get().room) return;
+    dropSessions(removed);
+    setStatus(s ? `${s.from} 를 목록에서 지웠습니다 — 다시 들어오면 다시 보입니다` : `나간 에이전트 ${removed.length}건을 목록에서 지웠습니다`);
+  } catch (e) {
+    setStatus(`목록에서 지우지 못했습니다 — ${(e as Error).message}`, true);
+    void loadSessions();
+  }
 }
 
 /* ---------- [창으로]: 그 세션의 터미널 창을 앞으로 ---------- */
