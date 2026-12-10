@@ -139,10 +139,11 @@ export interface RoomFile {
 
 // 서버가 띄운 에이전트(managed-agents.mjs list). 화면은 아래 필드만 쓴다
 export interface ManagedAgent {
-  id: string;
-  name?: string;
+  sessionId: string;
+  name: string;
   model?: string;
   status?: string;
+  stoppedAt?: string | null;
   bgId?: string | null;
   bgSessionId?: string | null;
   [key: string]: unknown;

@@ -1,8 +1,18 @@
-// ② A 사이드바 자리 — RoomList · PeopleList · ManagedAgentList · SideFoot(MeField · NotifyToggle · ThemeToggle · ShutdownButton)
-// ①단계는 옛 index.html 과 같은 DOM(id · class)만 둔다. 담당은 이 폴더(components/sidebar/**) 안에서만 고친다
+// ② A 사이드바 — RoomList · PeopleList · ManagedAgentList · SideFoot(MeField · NotifyToggle · ThemeToggle · ShutdownButton)
+// 창: RoomDialog(새 방) · AgentDialog(에이전트 추가)
+import { emit } from '../../store/bus.ts';
+import { useApp } from '../../store/state.ts';
 import { Icon } from '../Icon.tsx';
+import { AgentDialog } from './AgentDialog.tsx';
+import { ManagedAgentList } from './ManagedAgentList.tsx';
+import { PeopleList } from './PeopleList.tsx';
+import { RoomDialog } from './RoomDialog.tsx';
+import { RoomList } from './RoomList.tsx';
+import { SideFoot } from './SideFoot.tsx';
 
 export function Sidebar() {
+  const room = useApp((s) => s.room);
+  const off = useApp((s) => s.serverOff);
   return (
     <aside className="side" aria-label="대화방 목록">
       <div className="side-head">
@@ -11,29 +21,34 @@ export function Sidebar() {
       <nav className="side-section">
         <div className="side-label">
           <span>방</span>
-          <button type="button" id="new-room" className="icon-btn" title="새 방 만들기" aria-label="새 방 만들기">
+          <button type="button" id="new-room" className="icon-btn" title="새 방 만들기" aria-label="새 방 만들기" onClick={() => emit('openRoomDialog')}>
             <Icon name="plus" />
           </button>
         </div>
-        <ul id="room-list" />
+        <RoomList />
         <div className="side-label people-label">
           <span>이 방 에이전트</span>
-          <button type="button" id="new-agent" className="icon-btn" title="Claude Code 에이전트 추가" aria-label="에이전트 추가" disabled>
+          <button
+            type="button" id="new-agent" className="icon-btn" title="Claude Code 에이전트 추가" aria-label="에이전트 추가"
+            disabled={!room || off} onClick={() => emit('openAgentDialog')}
+          >
             <Icon name="plus" />
           </button>
         </div>
-        <ul id="people" className="people" />
-        <ul id="managed-agents" className="managed-agents" aria-label="서버가 띄운 에이전트" />
+        <PeopleList />
+        <ManagedAgentList />
       </nav>
-      <div className="side-foot">
-        <label className="me-field" title="이 화면에서 보낼 때 쓰는 이름">
-          <span id="me-avatar" className="avatar sm" aria-hidden="true" />
-          <input id="me" type="text" maxLength={40} autoComplete="off" aria-label="내 이름" />
-        </label>
-        <button type="button" id="notify" className="side-btn" aria-pressed="false">알림 켜기</button>
-        <button type="button" id="theme" className="side-btn" aria-pressed="false">다크 모드</button>
-        <button type="button" id="shutdown" className="side-btn danger" title="서버를 끄고 서버 창(start-chat)을 닫습니다. 에이전트 대화도 멈춥니다">서버 끄기</button>
-      </div>
+      <SideFoot />
     </aside>
+  );
+}
+
+// 사이드바 묶음의 창들 — App 이 .app 끝에 놓는다
+export function SidebarDialogs() {
+  return (
+    <>
+      <RoomDialog />
+      <AgentDialog />
+    </>
   );
 }

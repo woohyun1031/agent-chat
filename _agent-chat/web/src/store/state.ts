@@ -49,6 +49,8 @@ export interface AppState {
   conn: string | null; // 연결 끊김 띠 문구
   status: { text: string; error: boolean }; // 입력창 아래 한 줄
   serverOff: boolean; // [서버 끄기] 뒤 — 연결 오류를 띄우지 않는다
+  sideOpen: boolean; // 좁은 화면에서 사이드바를 연 상태
+  focusOff: boolean; // 이 서버는 [창으로] 를 못 한다(501) — 버튼을 모두 숨긴다
 }
 
 export function initialState(): AppState {
@@ -88,6 +90,8 @@ export function initialState(): AppState {
     conn: null,
     status: { text: '', error: false },
     serverOff: false,
+    sideOpen: false,
+    focusOff: false,
   };
 }
 

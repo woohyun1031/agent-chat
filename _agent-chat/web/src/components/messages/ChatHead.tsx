@@ -1,14 +1,16 @@
 // ② B 메시지 묶음 — ChatHeader(제목 · 메타 · [에이전트 대화 접기] · [방 정보] · [초대 문구 복사]) · ConnBanner · PauseBand
+import { setSide } from '../../store/actions.ts';
 import { useApp } from '../../store/state.ts';
 import { Icon } from '../Icon.tsx';
 
 export function ChatHead() {
   const room = useApp((s) => s.room);
   const conn = useApp((s) => s.conn);
+  const sideOpen = useApp((s) => s.sideOpen);
   return (
     <>
       <header className="chat-head">
-        <button type="button" id="side-toggle" className="icon-btn side-toggle" aria-label="방 목록 열기" title="방 목록" aria-expanded="false">
+        <button type="button" id="side-toggle" className="icon-btn side-toggle" aria-label="방 목록 열기" title="방 목록" aria-expanded={sideOpen} onClick={() => setSide(!sideOpen)}>
           <Icon name="menu" size={18} />
         </button>
         <div className="chat-title">

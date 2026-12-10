@@ -277,6 +277,34 @@ export async function selectRoom(name: string): Promise<void> {
   }
 }
 
+// 고른 방 없음 — 처음 켰을 때 방이 없는 상태와 같다. 마지막 방을 지웠을 때 쓴다
+export function clearRoom(): void {
+  roomAbort?.abort();
+  roomAbort = null;
+  const s = store.get();
+  store.set({
+    gen: s.gen + 1,
+    room: null,
+    loading: false,
+    unread: 0,
+    messages: [],
+    byId: new Map(),
+    sysNotes: [],
+    participants: [],
+    sessions: null,
+    sessionsError: '',
+    leader: null,
+    managedAgents: [],
+    managedAgentsError: '',
+    sessionOnline: null,
+    total: 0,
+    replyTo: null,
+    kbSel: null,
+    paused: null,
+    panelOpen: false,
+  });
+}
+
 /* ---------- 폴링 ---------- */
 let extrasTick = 0;
 async function pollOnce(): Promise<void> {
@@ -332,6 +360,15 @@ export async function startPolling(fromHash: string | null): Promise<string | nu
   roomsTimer = setInterval(loadRooms, 5_000);
   managedTimer = setInterval(loadManagedAgents, 30_000);
   return first;
+}
+
+// 창이 다시 보이면: 안 읽음 0 · 읽음 남기기 · 바로 가져오고 2초 간격으로(가려진 동안은 10초였다)
+export function onVisible(): void {
+  if (!visible()) return;
+  const s = store.get();
+  store.set({ unread: 0 });
+  markSeen(s.room, s.messages[s.messages.length - 1]?.id);
+  if (!s.serverOff) tick();
 }
 
 export function stopPolling(): void {
