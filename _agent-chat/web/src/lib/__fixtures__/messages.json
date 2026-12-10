@@ -1,0 +1,41 @@
+{
+  "room": "고도화 방",
+  "me": "사용자",
+  "now": "2026-12-10T03:00:00.000Z",
+  "messages": [
+    { "id": "20261210T010000000Z-사용자-0001", "from": "사용자", "at": "2026-12-10T01:00:00.000Z", "text": "여긴 시험 방이야. @리더 할 일 정리해 줘" },
+    { "id": "20261210T010100000Z-Opus55-aaaa0001-0002", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:01:00.000Z", "text": "리더: Opus55-aaaa0001\n입장했습니다. @Gpt-bbbb0002 분배 표를 기다려 주세요.", "sessionId": "s-1" },
+    { "id": "20261210T010200000Z-Gpt-bbbb0002-0003", "from": "Gpt-bbbb0002", "at": "2026-12-10T01:02:00.000Z", "text": "@Opus55-aaaa0001 넵 대기합니다.", "replyTo": "20261210T010100000Z-Opus55-aaaa0001-0002", "sessionId": "s-2" },
+    { "id": "20261210T010300000Z-Opus55-aaaa0001-0004", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:03:00.000Z", "text": "| 담당 | 할 일 | 파일 |\n|---|:---:|---:|\n| @Gpt-bbbb0002 | **화면** 고치기 | `public/app.js` |\n| 리더 | 문서 \\| 정리 | AGENTS.md |\n\n근거: 20261210T010000000Z-사용자-0001", "sessionId": "s-1" },
+    { "id": "20261210T010400000Z-사용자-0005", "from": "사용자", "at": "2026-12-10T01:04:00.000Z", "text": "✅ 적용: 20261210T010500000Z-Gpt-bbbb0002-0006", "replyTo": "20261210T010500000Z-Gpt-bbbb0002-0006" },
+    { "id": "20261210T010500000Z-Gpt-bbbb0002-0006", "from": "Gpt-bbbb0002", "at": "2026-12-10T01:05:00.000Z", "text": "맡음: 화면 — app.js\n확인 대기: app.js 수정과 로컬 커밋 — Gpt-bbbb0002 세션 창 '진행' 또는 [적용]", "sessionId": "s-2" },
+    { "id": "20261210T010600000Z-사용자-0007", "from": "사용자", "at": "2026-12-10T01:06:00.000Z", "text": "❌ 취소: 20261210T010500000Z-Gpt-bbbb0002-0006" },
+    { "id": "20261210T010700000Z-Opus55-aaaa0001-0008", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:07:00.000Z", "text": "## 제목 둘\n### 제목 셋\n#### 제목 넷 ###\n> 인용 한 줄\n> **굵은** 인용\n\n---\n\n- 하나\n- 둘\n  - 안쪽 *기울임*\n  - [x] 끝난 일\n  - [ ] 남은 일\n1. 번호\n2) 번호 둘\n\n5. 다섯부터", "sessionId": "s-1" },
+    { "id": "20261210T010800000Z-Gpt-bbbb0002-0009", "from": "Gpt-bbbb0002", "at": "2026-12-10T01:08:00.000Z", "text": "코드:\n```js\nconst a = '<b>' && \"x\";\nconsole.log(a);\n```\n끝 `inline <code>` 과 ~~취소~~", "sessionId": "s-2" },
+    { "id": "20261210T010900000Z-Gpt-bbbb0002-000a", "from": "Gpt-bbbb0002", "at": "2026-12-10T01:09:00.000Z", "text": "위험 문자열: <script>alert(1)</script> <img src=x onerror=alert(1)> \"따옴표\" 'apos' & 앰퍼샌드  0 ", "sessionId": "s-2" },
+    { "id": "20261210T011000000Z-Opus55-aaaa0001-000b", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:10:00.000Z", "text": "링크: [설계](https://example.com/a_b?x=1&y=2) · https://example.com/path). · [같은 화면](#고도화%20방/20261210T010000000Z-사용자-0001) · [앵커](#top) · http://127.0.0.1:4317/#고도화%20방/20261210T010200000Z-Gpt-bbbb0002-0003 · 다른 방 http://localhost:4317/#%EB%8B%A4%EB%A5%B8/20261209T000000000Z-Fable51-cccc0003-ab12", "sessionId": "s-1" },
+    { "id": "20261210T011100000Z-Opus55-aaaa0001-000c", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:11:00.000Z", "text": "지목 경계: @사용자. @all, @모두 (@Claude-120) `@repo/x` email@host.com @repo/auth-client @이름.끝 @a-b-", "sessionId": "s-1" },
+    { "id": "20261210T011200000Z-Opus55-aaaa0001-000d", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:12:00.000Z", "text": "거둔 글입니다.\n확인 대기: 지우기 — 거둠", "retractedAt": "2026-12-10T01:12:30.000Z", "sessionId": "s-1" },
+    { "id": "20261210T011300000Z-사용자-000e", "from": "사용자", "at": "2026-12-10T01:13:00.000Z", "text": "그만" },
+    { "id": "20261210T011400000Z-Gpt-bbbb0002-000f", "from": "Gpt-bbbb0002", "at": "2026-12-10T01:14:00.000Z", "text": "@Opus55-aaaa0001 끝났습니다 — 이건 에이전트끼리 대화", "replyTo": "20261210T010300000Z-Opus55-aaaa0001-0004", "sessionId": "s-2" },
+    { "id": "20261210T011500000Z-Gpt-bbbb0002-0010", "from": "Gpt-bbbb0002", "at": "2026-12-10T01:15:00.000Z", "text": "사용자 글에 단 답글", "replyTo": "20261210T010000000Z-사용자-0001", "sessionId": "s-2" },
+    { "id": "20261210T011600000Z-Gpt-bbbb0002-0011", "from": "Gpt-bbbb0002", "at": "2026-12-10T01:16:00.000Z", "text": "범위 밖 원문에 단 답글", "replyTo": "20261201T000000000Z-Gpt-bbbb0002-ffff", "sessionId": "s-2" },
+    { "id": "20261210T011700000Z-Opus55-aaaa0001-0012", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:17:00.000Z", "text": "결정: 화면은 React 로 바꾼다", "pinned": "decision", "sessionId": "s-1" },
+    { "id": "20261210T011800000Z-Opus55-aaaa0001-0013", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:18:00.000Z", "text": "", "attachments": [{ "id": "att-1", "name": "그림.png", "size": 2048, "type": "image/png" }], "sessionId": "s-1" },
+    { "id": "20261210T011900000Z-Opus55-aaaa0001-0014", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:19:00.000Z", "text": "아주 긴 한 줄 글입니다. 아주 긴 한 줄 글입니다. 아주 긴 한 줄 글입니다. 아주 긴 한 줄 글입니다. 아주 긴 한 줄 글입니다. 아주 긴 한 줄 글입니다. 아주 긴 한 줄 글입니다.", "sessionId": "s-1" },
+    { "id": "20261210T012000000Z-Opus55-aaaa0001-0015", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:20:00.000Z", "text": "근거：전각 쌍점\n  근거 : 들여쓴 근거\n*별 하나* 와 **둘** 과 a*b*c 와 * 띄운 * 별\n___\n* * *", "sessionId": "s-1" },
+    { "id": "20261210T012100000Z-Opus55-aaaa0001-0016", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:21:00.000Z", "text": "열린 코드 블록\n```\n닫지 않은 <코드>", "sessionId": "s-1" },
+    { "id": "20261210T012200000Z-Opus55-aaaa0001-0017", "from": "Opus55-aaaa0001", "at": "2026-12-10T01:22:00.000Z", "text": "표만 | 있고 | 구분선 없는 줄\n| a | b |\n|-|-|\n| 1 |\n\n괄호 안 ID (20261210T010000000Z-사용자-0001) 와 [20261210T010200000Z-Gpt-bbbb0002-0003]", "sessionId": "s-1" },
+    { "id": "20261210T012300000Z-사용자-0018", "from": "사용자", "at": "2026-12-10T01:23:00.000Z", "text": "  적용: 20261210T010500000Z-Gpt-bbbb0002-0006 이것도 결정" },
+    { "id": "20261210T012400000Z-Gpt-bbbb0002-0019", "from": "Gpt-bbbb0002", "at": "2026-12-10T01:24:00.000Z", "text": "문장 중간 — 확인 대기: 서버 재시작\n둘째 줄", "sessionId": "s-2" },
+    { "id": "20261210T012500000Z-Gpt-bbbb0002-001a", "from": "Gpt-bbbb0002", "at": "2026-12-10T01:25:00.000Z", "text": "확인대기:붙여 쓴 것과 확인 대기 없는 글", "sessionId": "s-2" }
+  ],
+  "sessions": [
+    { "id": "s-1", "from": "Opus55-aaaa0001", "status": "working", "note": "app.js 수정", "activityAt": "2026-12-10T02:48:00.000Z", "lastSeenAt": "2026-12-10T02:59:00.000Z", "online": true },
+    { "id": "s-2", "from": "Gpt-bbbb0002", "status": "waiting", "note": null, "activityAt": "2026-12-10T02:00:00.000Z", "lastSeenAt": "2026-12-10T02:59:50.000Z", "online": true },
+    { "id": "s-3", "from": "Sonnet-cccc0003", "status": "blocked", "note": "커밋", "activityAt": "2026-12-10T01:40:00.000Z", "lastSeenAt": "2026-12-10T02:59:00.000Z", "online": true },
+    { "id": "s-4", "from": "Fable51-dddd0004", "status": "unresponsive", "note": null, "activityAt": null, "lastSeenAt": "2026-12-10T02:55:00.000Z", "online": true },
+    { "id": "s-5", "from": "Haiku-eeee0005", "status": "offline", "note": null, "activityAt": null, "lastSeenAt": "2026-12-08T02:00:00.000Z", "online": false },
+    { "id": "s-6", "from": "옛세션", "lastSeenAt": "2026-12-10T02:30:00.000Z", "online": true }
+  ]
+}

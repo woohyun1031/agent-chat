@@ -14,3 +14,5 @@
 /_agent-chat/**/*.db-*
 /_agent-chat/**/node_modules/
 /_agent-chat/**/.DS_Store
+/_agent-chat/web/.dev/
+/_agent-chat/web/dist/

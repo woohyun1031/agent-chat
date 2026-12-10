@@ -16,7 +16,8 @@ import {
 } from './lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const PUBLIC = path.join(HERE, 'public');
+// 화면 파일 폴더. 새 화면(web/dist)을 실제 CSP 아래에서 띄워 볼 때만 AGENT_CHAT_PUBLIC 으로 바꾼다
+const PUBLIC = process.env.AGENT_CHAT_PUBLIC ? path.resolve(process.env.AGENT_CHAT_PUBLIC) : path.join(HERE, 'public');
 const HOST = '127.0.0.1';
 const portArg = process.argv.indexOf('--port');
 const PORT = Number(portArg > 0 ? process.argv[portArg + 1] : process.env.AGENT_CHAT_PORT || 4317);
@@ -42,6 +43,15 @@ const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
+};
+// 빌드된 화면의 /assets/<이름>. 이름은 한 단계 · 점으로 시작하지 않음(경로 탈출 차단), 형식은 아래 표만
+const ASSET_NAME = /^[\w-][\w.-]*$/;
+const ASSET_TYPES = {
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2',
+  '.png': 'image/png',
 };
 const PAGE_CSP =
   "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'";
@@ -225,7 +235,18 @@ async function handle(req, res) {
   if (req.method === 'GET' && STATIC[url.pathname]) {
     const [file, type] = STATIC[url.pathname];
     const extra = file === 'index.html' ? { 'Content-Security-Policy': PAGE_CSP } : {};
-    return send(res, 200, await fs.readFile(path.join(PUBLIC, file)), type, extra);
+    const body = await fs.readFile(path.join(PUBLIC, file)).catch(() => null);
+    if (!body) return send(res, 404, { error: '없는 파일입니다' });
+    return send(res, 200, body, type, extra);
+  }
+  if (req.method === 'GET' && parts[0] === 'assets' && parts.length === 2) {
+    const name = parts[1];
+    const type = ASSET_TYPES[path.extname(name).toLowerCase()];
+    const body = ASSET_NAME.test(name) && type
+      ? await fs.readFile(path.join(PUBLIC, 'assets', name)).catch(() => null) : null;
+    if (!body) return send(res, 404, { error: '없는 파일입니다' });
+    // 빌드 파일 이름에 내용 해시가 들어 있어 오래 캐시해도 된다
+    return send(res, 200, body, type, { 'Cache-Control': 'public, max-age=31536000, immutable' });
   }
   if (url.pathname === '/favicon.ico') {
     res.writeHead(204, SECURITY_HEADERS);
