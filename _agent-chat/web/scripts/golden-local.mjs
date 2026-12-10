@@ -8,9 +8,10 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { loadOldLib } from './old-lib.mjs';
+import { ensureOldPublic } from './old-public.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const APP_JS = path.join(HERE, '..', '..', 'public', 'app.js');
+const APP_JS = path.join(ensureOldPublic(), 'app.js'); // 옛 화면은 git 의 OLD_REF 에서 꺼낸다(③ 교체 뒤에도 같은 기준)
 const OUT = path.join(HERE, '..', '.dev', 'golden');
 const ME = '사용자';
 

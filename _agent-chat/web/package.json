@@ -14,10 +14,11 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "build": "tsc --noEmit && vite build",
+    "build:public": "node scripts/publish.mjs",
     "golden": "node scripts/golden-old.mjs",
     "golden:check": "node scripts/golden-old.mjs --check && node scripts/golden-check.mjs",
     "golden:local": "node scripts/golden-local.mjs",
-    "check": "tsc --noEmit && vitest run && node scripts/golden-old.mjs --check && vite build --outDir .dev/check-build --emptyOutDir && node scripts/same-dir.mjs .dev/check-build ../public --if-built"
+    "check": "tsc --noEmit && vitest run && node scripts/golden-old.mjs --check && vite build --outDir .dev/check-build --emptyOutDir && node scripts/same-dir.mjs .dev/check-build ../public"
   },
   "dependencies": {
     "react": "^19.2.0",

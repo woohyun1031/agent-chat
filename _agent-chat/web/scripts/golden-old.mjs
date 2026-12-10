@@ -7,10 +7,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadOldLib } from './old-lib.mjs';
+import { ensureOldPublic } from './old-public.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIX = path.join(HERE, '..', 'src', 'lib', '__fixtures__');
-const APP_JS = path.join(HERE, '..', '..', 'public', 'app.js');
+const APP_JS = path.join(ensureOldPublic(), 'app.js'); // 옛 화면은 git 의 OLD_REF 에서 꺼낸다(③ 교체 뒤에도 같은 기준)
 
 export function buildGolden(fixture, appJs = APP_JS) {
   const byId = new Map(fixture.messages.map((m) => [m.id, m]));
@@ -44,7 +45,7 @@ export function buildGolden(fixture, appJs = APP_JS) {
     STATUS_LABEL: old.STATUS_LABEL,
     STATUS_ORDER: old.STATUS_ORDER,
   };
-  return { source: 'public/app.js', messages, sessions, misc };
+  return { source: 'public/app.js', messages, sessions, misc }; // 기록용 이름은 그대로(golden.json 바이트 유지)
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

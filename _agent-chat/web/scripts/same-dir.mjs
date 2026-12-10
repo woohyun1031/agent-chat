@@ -33,7 +33,7 @@ for (const [f, h] of x) if (!y.has(f)) diffs.push(`없음(public): ${f}`); else 
 for (const f of y.keys()) if (!x.has(f)) diffs.push(`남음(public): ${f}`);
 if (diffs.length) {
   console.log(diffs.join('\n'));
-  console.log(`SAME-DIR 다름 ${diffs.length}곳 — npm run build 로 public 을 다시 만들고 소스와 함께 스테이징하세요`);
+  console.log(`SAME-DIR 다름 ${diffs.length}곳 — npm run build:public 으로 public 을 다시 만들고 소스와 함께 스테이징하세요`);
   process.exit(1);
 }
 console.log(`SAME-DIR 같음 — 파일 ${x.size}개`);

@@ -1,6 +1,6 @@
 # 디자인 규칙 (design-system.md)
 
-`_agent-chat/public/*` 화면을 만들거나 고칠 때 따른다(루트 `CLAUDE.md` 가 이 문서를 가리킨다). 값은 `public/style.css` 의 `:root` 토큰과 같다 — 둘이 어긋나면 이 문서를 고치고 토큰을 맞춘다.
+화면(소스 `_agent-chat/web/src/*`, 빌드 결과 `_agent-chat/public/*`)을 만들거나 고칠 때 따른다(루트 `CLAUDE.md` 가 이 문서를 가리킨다). 값은 `web/src/style.css` 의 `:root` 토큰과 같다 — 둘이 어긋나면 이 문서를 고치고 토큰을 맞춘다.
 근거: 바이브 코딩 에센셜 6.2(직관성 · 일관성 · 가독성 · 반응성) · 6.5(규칙 문서) 와 `에이전트 공유 작업소/UI-보강-계획.md` 7절 레퍼런스(R1 Primer 토큰 · R2 Atlassian 간격/모서리 · R3 Rocket.Chat 상태 점 · R4 Zulip 키보드 · R5 Mattermost 메시지 구조).
 
 ## 색 — 역할 5개 + 상태 4개
@@ -33,7 +33,7 @@
 |---|---|
 | 버튼 4종 | **primary** 메인 바탕 + `--on-accent`, 높이 32(보내기 · 확인 창 주 행동) / **secondary** 투명 + 1px 선, hover 메인 선 + 글자(`.ghost` `.side-btn`) / **danger** secondary 모양, hover · 확인 창에서 위험색 / **icon** 28×28 정사각, 선 아이콘(`.icon-btn` `.room-del` `.person-win`). 모두 `:active` 는 1px 내려감, 비활성 opacity .5 |
 | 초점 | 모든 요소 `:focus-visible` 에 2px 메인색 링, 2px 띄움. `outline: none` 금지(입력 상자는 상자 테두리 링으로 대신) |
-| 아이콘 | 16px 선 아이콘(선 굵기 1.75, 둥근 끝) 인라인 SVG 한 벌(`app.js` ICONS). 글자 기호 · 이모지로 아이콘을 만들지 않는다 |
+| 아이콘 | 16px 선 아이콘(선 굵기 1.75, 둥근 끝) 인라인 SVG 한 벌(`web/src/lib/icons.ts` ICONS). 글자 기호 · 이모지로 아이콘을 만들지 않는다 |
 | 입력 | 1px 선, 초점 시 메인색 선 + 1px 링(`.box:focus-within`) |
 | 카드 | `--bg` 바탕, 1px 선, `--r-lg`, 안쪽 여백 12~16 |
 | 상태 점 | 10px 원, 사이드바 색 2px 테두리, 응답 없음은 빈 원. 목록 · 멘션 팝업 · 확인 요청 카드에서 같은 점 |

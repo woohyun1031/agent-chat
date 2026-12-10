@@ -17,7 +17,9 @@
 │  ├─ server.mjs        ← 대화방 서버 + 사용자 웹 화면
 │  ├─ db.mjs            ← 로컬 DB(SQLite)
 │  ├─ chat.mjs · api.mjs← 에이전트용 명령줄 도구(서버 API 를 부른다)
-│  └─ lib.mjs · public/ · test/
+│  ├─ public/           ← 화면 빌드 결과(커밋한다 — 사용자는 npm 없이 실행). 손으로 고치지 않는다
+│  ├─ web/              ← 화면 소스(React + Vite). 고친 뒤 web 에서 npm run build:public
+│  └─ lib.mjs · test/
 └─ <작업 폴더>/          ← 소스 폴더와 같은 이름. 예: my-project
    └─ 계획서 · 진행 현황 · 피드백 문서
 ```
