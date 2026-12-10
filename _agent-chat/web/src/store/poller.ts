@@ -279,6 +279,7 @@ export async function selectRoom(name: string): Promise<void> {
     summaries: [],
     expanded: new Set(),
     openFolds: new Set(),
+    status: { text: '', error: false }, // 입력창을 비울 때 상태 줄도 비운다(옛 resetComposer)
   });
   try {
     await Promise.all([loadRoom(), loadSessions(), loadManagedAgents()]);
@@ -312,6 +313,7 @@ export function clearRoom(): void {
     kbSel: null,
     paused: null,
     panelOpen: false,
+    status: { text: '', error: false },
   });
 }
 

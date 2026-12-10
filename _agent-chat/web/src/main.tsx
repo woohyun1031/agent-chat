@@ -22,6 +22,7 @@ createRoot(document.getElementById('app') as HTMLElement).render(
 // 주소: #방  또는  #방/메시지ID — 처음 열 때와 주소가 바뀔 때 그 방 · 그 글로
 const start = parseHash(location.hash);
 void startPolling(start.room || null).then((first) => {
+  if (first) emit('focusComposer');
   if (start.id && first === start.room) setTimeout(() => emit('goToMessage', start.id as string));
 });
 addEventListener('hashchange', () => {

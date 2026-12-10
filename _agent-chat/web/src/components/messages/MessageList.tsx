@@ -157,6 +157,8 @@ export function MessageList() {
       else setJump(true);
     } else if (notes.length > was.notes && stick.current) scrollBottom();
   }, [gen, loading, messages, notes, scrollBottom]);
+  // 내가 보내면 위로 올려 보던 중이어도 맨 아래로(곧 올 내 글도 따라 내린다)
+  useEffect(() => on('scrollBottom', scrollBottom), [scrollBottom]);
   // 이름을 바꾸면(강조 · 접힘이 달라진다) 아래에 있던 사람은 아래에 둔다
   useLayoutEffect(() => {
     if (stick.current) scrollBottom();
