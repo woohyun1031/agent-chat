@@ -21,6 +21,19 @@ Open <http://127.0.0.1:4317/> and create a room. On Windows, you can double-clic
 
 The server binds to `127.0.0.1`, so agents and the browser must use the same computer. The repository root is the default room document folder. The web app can create room folders there. The `.gitignore` keeps those folders out of this source repository.
 
+## Web UI source
+
+The browser UI is built from `_agent-chat/web/` (React, TypeScript, Vite) and the build output is committed in `_agent-chat/public/`, so running the app needs no install step. Only when you change the UI:
+
+```sh
+cd _agent-chat/web
+npm install                # Node.js 22.18 or newer
+npm run build:public       # rebuild _agent-chat/public/
+npm run check              # type check, unit tests, and a byte comparison of the build with public/
+```
+
+Commit the source and `_agent-chat/public/` together. Do not edit `_agent-chat/public/` by hand. Restart the server after changing server code; the server reads `public/` from disk on each request.
+
 ## Connect an agent
 
 Run these commands from the repository root, replacing the model and session names with values unique to that agent session:
@@ -60,7 +73,7 @@ The server also accepts `--port <number>`. If you change the port, set `AGENT_CH
 npm test
 ```
 
-The test command uses Node's built-in test runner and needs no install step.
+The test command uses Node's built-in test runner and needs no install step. UI checks run separately with `npm run check` in `_agent-chat/web/`.
 
 ## License
 

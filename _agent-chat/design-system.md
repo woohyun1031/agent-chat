@@ -31,7 +31,7 @@
 
 | 조각 | 규칙 |
 |---|---|
-| 버튼 4종 | **primary** 메인 바탕 + `--on-accent`, 높이 32(보내기 · 확인 창 주 행동) / **secondary** 투명 + 1px 선, hover 메인 선 + 글자(`.ghost` `.side-btn`) / **danger** secondary 모양, hover · 확인 창에서 위험색 / **icon** 28×28 정사각, 선 아이콘(`.icon-btn` `.room-del` `.person-win`). 모두 `:active` 는 1px 내려감, 비활성 opacity .5 |
+| 버튼 4종 | **primary** 메인 바탕 + `--on-accent`, 높이 32(보내기 · 확인 창 주 행동) / **secondary** 투명 + 1px 선, hover 메인 선 + 글자(`.ghost` `.side-btn`) / **danger** secondary 모양, hover · 확인 창에서 위험색 / **icon** 28×28 정사각, 선 아이콘(`.icon-btn` `.room-del` `.person-win` `.person-del`). 모두 `:active` 는 1px 내려감, 비활성 opacity .5 |
 | 초점 | 모든 요소 `:focus-visible` 에 2px 메인색 링, 2px 띄움. `outline: none` 금지(입력 상자는 상자 테두리 링으로 대신) |
 | 아이콘 | 16px 선 아이콘(선 굵기 1.75, 둥근 끝) 인라인 SVG 한 벌(`web/src/lib/icons.ts` ICONS). 글자 기호 · 이모지로 아이콘을 만들지 않는다 |
 | 입력 | 1px 선, 초점 시 메인색 선 + 1px 링(`.box:focus-within`) |
