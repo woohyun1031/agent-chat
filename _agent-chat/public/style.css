@@ -152,6 +152,12 @@ code { font-family: "D2Coding", Consolas, monospace; font-size: 0.88em; backgrou
 .people li:hover .person-win, .people li:focus-within .person-win, .people .person-win:focus-visible { opacity: 0.8; }
 .people button.person-win:hover { opacity: 1; color: var(--accent); }
 @media (hover: none) { .people button.person-win { opacity: 0.8; } }
+/* 목록에서 지우기(×): 나감 줄만, [창으로] 처럼 마우스 · 포커스 때 보인다. 데이터를 지우지 않으므로 위험색이 아니다 */
+.people button.person-del { flex: 0 0 auto; width: 28px; height: 28px; justify-content: center; padding: 0; opacity: 0; }
+.people li:hover .person-del, .people li:focus-within .person-del, .people .person-del:focus-visible { opacity: 0.8; }
+.people button.person-del:hover { opacity: 1; color: var(--side-strong); }
+@media (hover: none) { .people button.person-del { opacity: 0.8; } }
+.side-actions { display: inline-flex; align-items: center; gap: 2px; }
 .people .off { opacity: 0.6; }
 .face { position: relative; display: inline-flex; flex-shrink: 0; }
 .presence-dot { position: absolute; right: -3px; bottom: -3px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--side); background: var(--silent); }
@@ -399,7 +405,7 @@ button.attach-btn { background: none; border: 0; }
 .btn-primary { background: var(--accent); color: var(--on-accent); border: 1px solid transparent; border-radius: var(--r-sm); padding: 4px 14px; min-height: 28px; font-size: var(--fs-sm); font-weight: 600; }
 .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
 .ic { display: inline-block; vertical-align: -0.2em; flex-shrink: 0; }
-.icon-btn .ic, .room-del .ic, .person-win .ic, .reply-cancel .ic, .pending button .ic { vertical-align: middle; }
+.icon-btn .ic, .room-del .ic, .person-win .ic, .person-del .ic, .reply-cancel .ic, .pending button .ic { vertical-align: middle; }
 .quote-mark .ic { vertical-align: -0.15em; }
 .msg-link .ic { vertical-align: -0.15em; margin-right: 2px; }
 

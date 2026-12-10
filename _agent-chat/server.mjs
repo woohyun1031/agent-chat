@@ -461,13 +461,24 @@ async function handle(req, res) {
     //   POST /api/rooms/:room/sessions/:id/leave       → 세션
     //   POST /api/rooms/:room/sessions/:id/focus       → { focused, flashed, title, hwnd, windows, … } 그 세션의 터미널 창을 앞으로
     //        (화면 전용 — Origin 필요. Windows 가 아니면 501, 세션에 창 정보가 없으면 409)
+    //   POST /api/rooms/:room/sessions/:id/remove      → { removed: [세션 ID…] } 그 세션과 같은 이름의 나감 세션을 목록에서 지운다
+    //        (화면 전용 — Origin 필요. 나감이 아니면 409). 글 · 임무는 그대로, 다시 신호가 오면 다시 보인다
+    //   POST /api/rooms/:room/sessions/remove-offline  → { removed: [...] } 이 방의 나감 세션 모두(화면 전용)
+    //   GET  …/sessions 는 목록에서 지운 세션을 빼고 준다. ?all=1 이면 모두(지운 세션은 removedAt 이 있다)
     //   세션 응답에는 창 정보 agentPid · hostPid · hostName(없으면 null)도 들어 있다 — join 본문으로 받는다
     if (parts[3] === 'sessions') {
       if (parts.length === 4 && req.method === 'GET') {
         const leader = typeof store.roomLeader === 'function' ? await store.roomLeader(room) : null;
         const paused = typeof store.roomPaused === 'function' ? await store.roomPaused(room) : null;
         const summaryDue = typeof store.summaryDue === 'function' ? await store.summaryDue(room) : null;
-        return send(res, 200, { sessions: await storeFn('listSessions')(room), leader, paused, summaryDue });
+        const sessions = await storeFn('listSessions')(room, { all: url.searchParams.get('all') === '1' });
+        return send(res, 200, { sessions, leader, paused, summaryDue });
+      }
+      const removeAll = parts.length === 5 && parts[4] === 'remove-offline';
+      if (req.method === 'POST' && (removeAll || (parts.length === 6 && parts[5] === 'remove'))) {
+        await readJson(req); // 다른 사이트의 단순 폼 전송을 막으려고 JSON 형식은 요구한다
+        if (!origin) throw new ChatError(403, '목록에서 지우기는 채팅 화면에서만 할 수 있습니다');
+        return send(res, 200, await storeFn('removeSessions')(room, removeAll ? null : sessionParam(decode(parts[4]))));
       }
       if (parts.length === 4 && req.method === 'POST') {
         const s = sessionBody(await readJson(req));

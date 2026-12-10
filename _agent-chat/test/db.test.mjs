@@ -274,3 +274,67 @@ test('방 폴더가 없는 방도 지우고, 같은 이름으로 다시 만들 �
   await assert.rejects(store.deleteRoom('_hidden'), /방 이름이 올바르지 않습니다/);
   store.close();
 });
+
+test('목록에서 지우기: 나감만 · 같은 이름 묶음 · 글 · 임무 · 다른 방은 그대로 · 다시 신호가 오면 다시 보인다', async (t) => {
+  const { root, dbPath } = await fixture(t);
+  const store = await openStore({ root, dbPath });
+  const room = 'semi-dispatch-120';
+  await store.createRoom('other-room');
+  const old1 = store.joinSession(room, { model: 'Opus55', sessionName: 'old' });
+  const old2 = store.joinSession(room, { model: 'Opus55', sessionName: 'old' }); // 같은 이름으로 다시 참여
+  const silent = store.joinSession(room, { model: 'Opus55', sessionName: 'silent' });
+  const live = store.joinSession(room, { model: 'Opus55', sessionName: 'live' });
+  const gone = store.joinSession(room, { model: 'GPT6', sessionName: 'gone' });
+  store.joinSession('other-room', { sessionId: old1.id });
+  const msg = store.postMessage(room, '', '남길 글', { sessionId: old1.id });
+  store.addTask(room, { sessionId: old1.id, title: '남길 임무', owner: old1.from });
+  store.heartbeatSession(room, live.id, { waiting: true });
+  store.leaveSession(room, gone.id); // 스스로 나감
+
+  const sql = new DatabaseSync(dbPath);
+  const agoMs = (id, ms, r = room) => sql.prepare('UPDATE session_rooms SET last_seen_at = ? WHERE session_id = ? AND room = ?')
+    .run(new Date(Date.now() - ms).toISOString(), id, r);
+  agoMs(old1.id, 30 * 60_000);
+  agoMs(old2.id, 20 * 60_000);
+  agoMs(old1.id, 30 * 60_000, 'other-room');
+  agoMs(silent.id, 5 * 60_000); // 응답 없음(2~10분)
+  agoMs(gone.id, 60_000); // 1분 전에 나감
+  const status = (id) => store.listSessions(room, { all: true }).find((s) => s.id === id);
+  assert.equal(status(old1.id).status, 'offline');
+  assert.equal(status(silent.id).status, 'unresponsive');
+
+  // 나감이 아니면 거절(응답 없음 · 대기 중), 없는 세션은 404
+  assert.throws(() => store.removeSessions(room, silent.id), (e) => e.status === 409);
+  assert.throws(() => store.removeSessions(room, live.id), (e) => e.status === 409);
+  assert.throws(() => store.removeSessions(room, crypto.randomUUID()), (e) => e.status === 404);
+  assert.throws(() => store.removeSessions(room, 'bad'), (e) => e.status === 400);
+
+  // 한 줄을 지우면 같은 이름의 나감 세션이 함께 빠진다
+  assert.deepEqual(store.removeSessions(room, old2.id).removed.sort(), [old1.id, old2.id].sort());
+  const ids = () => store.listSessions(room).map((s) => s.id).sort();
+  assert.deepEqual(ids(), [silent.id, live.id, gone.id].sort());
+  const all = store.listSessions(room, { all: true });
+  assert.equal(all.length, 5);
+  assert.ok(all.find((s) => s.id === old1.id).removedAt);
+  assert.equal(all.find((s) => s.id === live.id).removedAt, null);
+  // 이미 지운 세션은 다시 지울 수 없다(목록에 없음)
+  assert.throws(() => store.removeSessions(room, old1.id), (e) => e.status === 404);
+  // 글 · 임무 · 다른 방 목록은 그대로
+  assert.equal(store.getMessage(room, msg.id).text, '남길 글');
+  assert.equal(store.listTasks(room)[0].title, '남길 임무');
+  assert.deepEqual(store.listSessions('other-room').map((s) => s.id), [old1.id]);
+
+  // 방 전체: 나감(스스로 나감 포함)만 지운다
+  assert.deepEqual(store.removeSessions(room).removed, [gone.id]);
+  assert.deepEqual(ids(), [silent.id, live.id].sort());
+  assert.deepEqual(store.removeSessions(room).removed, []);
+
+  // 다시 신호가 오면(살아난 wait · 다시 참여) 다시 보인다
+  store.heartbeatSession(room, old1.id, { waiting: true });
+  store.joinSession(room, { sessionId: gone.id });
+  assert.deepEqual(ids(), [old1.id, silent.id, live.id, gone.id].sort());
+  assert.equal(status(old1.id).status, 'waiting');
+  assert.equal(status(old1.id).removedAt, null);
+  sql.close();
+  store.close();
+});

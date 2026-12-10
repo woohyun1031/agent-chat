@@ -6,6 +6,7 @@ const els = {
   roomList: $('#room-list'),
   newRoom: $('#new-room'),
   newAgent: $('#new-agent'),
+  clearOffline: $('#clear-offline'),
   people: $('#people'),
   managedAgents: $('#managed-agents'),
   me: $('#me'),
@@ -1345,16 +1346,63 @@ function peopleList() {
   );
 }
 
+// 목록에서 지우기(응답 없는 에이전트 지우기 — 기준·범위 안.md): 나감인 에이전트만. 글 · 임무는 그대로이고
+// 다시 들어오면 다시 보이므로 확인 창은 띄우지 않는다. s 가 없으면 이 방의 나감 모두
+async function removeOffline(room, s, btn) {
+  btn.disabled = true;
+  try {
+    const path = s ? `/api/rooms/${enc(room)}/sessions/${enc(s.id)}/remove` : `/api/rooms/${enc(room)}/sessions/remove-offline`;
+    const { removed } = await api(path, { method: 'POST', json: {} });
+    if (room !== state.room) return;
+    const gone = new Set(removed);
+    applySessions((state.sessions || []).filter((x) => !gone.has(x.id)));
+    setStatus(s ? `${s.from} 를 목록에서 지웠습니다 — 다시 들어오면 다시 보입니다` : `나간 에이전트 ${removed.length}건을 목록에서 지웠습니다`);
+  } catch (e) {
+    setStatus(`목록에서 지우지 못했습니다 — ${e.message}`, true);
+    loadSessions();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function removeButton(room, s) {
+  const b = el('button', 'person-del');
+  b.append(icon('x', 15));
+  b.type = 'button';
+  b.title = `${s.from} 를 목록에서 지웁니다(글 · 임무는 그대로, 다시 들어오면 다시 보임)`;
+  b.setAttribute('aria-label', `${s.from} 목록에서 지우기`);
+  b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    removeOffline(room, s, b);
+  });
+  return b;
+}
+
+els.clearOffline.addEventListener('click', () => {
+  if (state.room) removeOffline(state.room, null, els.clearOffline);
+});
+
+// 제목 줄 [×]: 나감이 둘 이상일 때만 — 하나면 그 줄의 [×] 로 충분하다
+function renderClearOffline(offline) {
+  els.clearOffline.hidden = offline < 2;
+  const label = `나간 에이전트 ${offline}명 목록에서 지우기`;
+  els.clearOffline.title = label;
+  els.clearOffline.setAttribute('aria-label', label);
+}
+
 function renderPeople() {
   if (!state.room) {
+    renderClearOffline(0);
     els.people.replaceChildren();
     return;
   }
   if (!state.sessions) {
+    renderClearOffline(0);
     els.people.replaceChildren(el('li', 'side-empty', state.sessionsError || '불러오는 중…'));
     return;
   }
   const list = peopleList();
+  renderClearOffline(list.filter((s) => statusOf(s) === 'offline').length);
   if (!list.length) {
     els.people.replaceChildren(el('li', 'side-empty', '아직 참여한 에이전트가 없습니다'));
     return;
@@ -1375,6 +1423,7 @@ function renderPeople() {
       b.addEventListener('click', () => insertMention(s.from));
       li.append(b);
       if (s.hostPid && !focusOff) li.append(focusButton(state.room, s, 'person-win', ''));
+      if (st === 'offline') li.append(removeButton(state.room, s));
       return li;
     }),
   );

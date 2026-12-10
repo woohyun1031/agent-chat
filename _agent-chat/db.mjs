@@ -27,7 +27,7 @@ const ASK_RE = /(^|[\s(\[·—.-])확인\s*대기\s*[:：]\s*(.+)/mu;
 const OFFLINE = { status: 'offline', note: null, activityAt: null };
 const SESSION_COLS = `s.id,s.model,s.session_name,s.from_name,s.agent_pid,s.host_pid,s.host_name,
     sr.joined_at,sr.last_seen_at,sr.left_at,sr.waiting,sr.waiting_at,sr.activity,sr.activity_note,sr.activity_at,
-    sr.read_cursor`;
+    sr.read_cursor,sr.removed_at`;
 const MESSAGE_COLS = 'id,from_name,at,text,reply_to,session_id,retracted_at';
 // 화면이 since 폴링 중에도 이미 받은 글의 거둠을 반영하도록 메시지 목록에 함께 주는 최근 거둠 수
 const RETRACTIONS_MAX = 200;
@@ -87,6 +87,11 @@ function sessionStatus(row, now = Date.now()) {
   if (recent) return { status: 'unresponsive', note: null, activityAt: row.last_seen_at };
   return OFFLINE;
 }
+
+// 목록에서 지움(응답 없는 에이전트 지우기 — 에이전트 대화방 고도화/응답 없는 에이전트 지우기 — 기준·범위 안.md):
+// 지운 시각 뒤로 신호(join · wait · 글 · 상태)가 없을 때만 숨긴다 — 다시 신호가 오면 저절로 다시 보인다
+// (지우는 세션은 나감 — 마지막 신호가 늘 지운 시각보다 앞이다)
+const isRemoved = (row) => row.removed_at != null && row.last_seen_at < row.removed_at;
 
 function messageFromRow(row, attachments) {
   return {
@@ -188,7 +193,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath(), progres
   // 세션 상태 열(대기 중 · 작업 중 · 확인 대기). 이전 DB 에는 없으므로 기존 행을 지우지 않고 추가한다
   const sessionRoomCols = new Set(db.prepare('PRAGMA table_info(session_rooms)').all().map((c) => c.name));
   for (const [col, type] of [['waiting', 'INTEGER'], ['waiting_at', 'TEXT'], ['activity', 'TEXT'],
-    ['activity_note', 'TEXT'], ['activity_at', 'TEXT'], ['read_cursor', 'TEXT']]) {
+    ['activity_note', 'TEXT'], ['activity_at', 'TEXT'], ['read_cursor', 'TEXT'], ['removed_at', 'TEXT']]) {
     if (!sessionRoomCols.has(col)) db.exec(`ALTER TABLE session_rooms ADD COLUMN ${col} ${type}`);
   }
   // 창 정보(확인 요청 카드 [창으로]): 에이전트 프로세스 PID 와 창을 가진 프로세스 PID · 이름. join 때 CLI 가 보낸다(Windows 만)
@@ -473,6 +478,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath(), progres
       agentPid: row.agent_pid ?? null,
       hostPid: row.host_pid ?? null,
       hostName: row.host_name ?? null,
+      removedAt: isRemoved(row) ? row.removed_at : null,
     };
   }
 
@@ -609,11 +615,45 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath(), progres
     return sessionView(sessionRow.get(room, id));
   }
 
-  function listSessions(room) {
+  // all: 목록에서 지운 세션도 함께(removedAt 이 붙어 있다). 기본은 지운 세션을 뺀다
+  function listSessions(room, { all = false } = {}) {
     requireRoom(room);
     return db.prepare(`SELECT ${SESSION_COLS} FROM sessions s
       JOIN session_rooms sr ON sr.session_id = s.id
-      WHERE sr.room = ? ORDER BY sr.last_seen_at DESC`).all(room).map(sessionView);
+      WHERE sr.room = ? ORDER BY sr.last_seen_at DESC`).all(room)
+      .filter((row) => all || !isRemoved(row)).map(sessionView);
+  }
+
+  // 목록에서 지우기: 나감(offline) 세션만. id 를 주면 그 세션과 같은 이름의 나감 세션 모두(화면은 이름마다 한 줄),
+  // 주지 않으면 이 방의 나감 세션 모두. 글 · 임무 · 다른 방은 건드리지 않는다. → { removed: [세션 ID…] }
+  function removeSessions(room, id = null) {
+    requireRoom(room);
+    if (id !== null) requireSessionId(id);
+    const now = new Date().toISOString();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = db.prepare(`SELECT ${SESSION_COLS} FROM sessions s
+        JOIN session_rooms sr ON sr.session_id = s.id WHERE sr.room = ?`).all(room).filter((row) => !isRemoved(row));
+      let targets = rows;
+      if (id !== null) {
+        const target = rows.find((row) => row.id === id);
+        if (!target) throw new ChatError(404, '목록에 그 세션이 없습니다');
+        if (sessionStatus(target).status !== 'offline') {
+          throw new ChatError(409, '나감인 에이전트만 목록에서 지울 수 있습니다');
+        }
+        targets = rows.filter((row) => row.from_name === target.from_name);
+      }
+      const offline = targets.filter((row) => sessionStatus(row).status === 'offline');
+      const mark = db.prepare('UPDATE session_rooms SET removed_at = ? WHERE room = ? AND session_id = ?');
+      // 지운 시각은 마지막 신호보다 늘 뒤(막 leave 한 세션을 같은 밀리초에 지워도 숨겨지게)
+      for (const row of offline) {
+        const at = now > row.last_seen_at ? now : new Date(Date.parse(row.last_seen_at) + 1).toISOString();
+        mark.run(at, room, row.id);
+      }
+      const removed = offline.map((row) => row.id);
+      db.exec('COMMIT');
+      return { removed };
+    } catch (err) { db.exec('ROLLBACK'); throw err; }
   }
 
   // 올리기 직전 검사(H): 세션이 basedOn(없으면 read_cursor)까지 보고 쓴 글인데, 그 뒤에 우선 글
@@ -777,7 +817,7 @@ export async function openStore({ root = ROOT, dbPath = defaultDbPath(), progres
     setPin, listPins, listTasks, addTask, updateTask, listSummaries, summaryDue, addSummary, readSummary, brief,
     writeProgress: async (room) => { requireRoom(room); return board.writeProgress(room); },
     addAttachment, readAttachment, listParticipants,
-    joinSession, heartbeatSession, setSessionActivity, leaveSession, listSessions, getSession, markRead, roomLeader,
+    joinSession, heartbeatSession, setSessionActivity, leaveSession, listSessions, removeSessions, getSession, markRead, roomLeader,
     listManagedAgents, getManagedAgent, addManagedAgent, stopManagedAgent,
     close: () => { board.close(); db.close(); },
   };
