@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App.tsx';
 import { parseHash } from './lib/hash.ts';
 import { LS_THEME, lsGet } from './lib/storage.ts';
+import { emit } from './store/bus.ts';
+import { openLink } from './store/messages.ts';
 import { startPolling } from './store/poller.ts';
 import './style.css';
 
@@ -17,4 +19,12 @@ createRoot(document.getElementById('app') as HTMLElement).render(
   </StrictMode>,
 );
 
-void startPolling(parseHash(location.hash).room || null);
+// 주소: #방  또는  #방/메시지ID — 처음 열 때와 주소가 바뀔 때 그 방 · 그 글로
+const start = parseHash(location.hash);
+void startPolling(start.room || null).then((first) => {
+  if (start.id && first === start.room) setTimeout(() => emit('goToMessage', start.id as string));
+});
+addEventListener('hashchange', () => {
+  const { room, id } = parseHash(location.hash);
+  if (room) void openLink(room, id);
+});

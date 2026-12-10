@@ -2,7 +2,7 @@
 import type {
   Leader, ManagedAgent, Message, Paused, Pin, Room, ServerInfo, Session, Summary, SummaryDue, Task,
 } from '../api/types.ts';
-import { LS_DRAFT, LS_ME, LS_SEEN, LS_SEEN_COUNT, lsGet, readLs } from '../lib/storage.ts';
+import { LS_DRAFT, LS_FOLD, LS_ME, LS_SEEN, LS_SEEN_COUNT, lsGet, readLs } from '../lib/storage.ts';
 import { createStore, useStore } from './store.ts';
 
 // 들어옴 · 나감 안내 줄(메시지 사이에 끼운다). afterId = 그때 마지막으로 받은 글
@@ -11,6 +11,7 @@ export interface SysNote {
   afterId: string | null;
   text: string;
   on: boolean;
+  at: string; // 안내한 시각(ISO)
 }
 
 export interface AppState {
@@ -51,6 +52,7 @@ export interface AppState {
   serverOff: boolean; // [서버 끄기] 뒤 — 연결 오류를 띄우지 않는다
   sideOpen: boolean; // 좁은 화면에서 사이드바를 연 상태
   focusOff: boolean; // 이 서버는 [창으로] 를 못 한다(501) — 버튼을 모두 숨긴다
+  foldOn: boolean; // [에이전트 대화 접기] 켜짐(브라우저에 기억)
 }
 
 export function initialState(): AppState {
@@ -92,6 +94,7 @@ export function initialState(): AppState {
     serverOff: false,
     sideOpen: false,
     focusOff: false,
+    foldOn: lsGet(LS_FOLD) !== 'off',
   };
 }
 

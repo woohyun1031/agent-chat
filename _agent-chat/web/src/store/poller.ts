@@ -8,9 +8,12 @@ import type {
   ManagedAgent, Message, MessagesResponse, Participant, Pin, Retraction, Room, ServerInfo, Session, SessionsResponse,
   Summary, Task,
 } from '../api/types.ts';
+import { askOf } from '../lib/ask.ts';
+import { isHit } from '../lib/mention.ts';
 import { isOnline } from '../lib/status.ts';
 import { LS_SEEN, LS_SEEN_COUNT } from '../lib/storage.ts';
-import { type AppState, store } from './state.ts';
+import { notify, notifyAsk } from './notify.ts';
+import { type AppState, me, store } from './state.ts';
 
 const LAST = 300;
 const visible = () => typeof document === 'undefined' || !document.hidden;
@@ -82,6 +85,13 @@ export function addFresh(msgs: Message[]): void {
     unread: visible() ? s.unread : s.unread + others,
   });
   markSeen(s.room, fresh[fresh.length - 1].id);
+  // 막 도착한 남의 글만 알린다(방을 열 때 불러온 지난 글로는 알리지 않는다)
+  const who = me();
+  for (const m of fresh) {
+    if (m.from === who || !s.room) continue;
+    if (askOf(m)) notifyAsk(m, s.room);
+    if (isHit(m, who)) notify(m, s.room);
+  }
 }
 
 // 이미 받은 글이 나중에 거둬지면 그 글만 바꾼다(폴링 응답의 retractions)
@@ -132,8 +142,8 @@ function applySessions(list: Session[], rest: Omit<SessionsResponse, 'sessions'>
       // 들어옴 · 나감은 '나감(offline)' 전이로만 판단한다 — 대기 중 ↔ 작업 중 사이는 안내하지 않는다
       const was = prev.get(x.id) ?? false;
       const now = isOnline(x);
-      if (now && !was) notes.push({ key: ++sysKey, afterId: lastId, text: `${x.from} 들어왔습니다`, on: true });
-      if (!now && was) notes.push({ key: ++sysKey, afterId: lastId, text: `${x.from} 나갔습니다`, on: false });
+      if (now && !was) notes.push({ key: ++sysKey, afterId: lastId, text: `${x.from} 들어왔습니다`, on: true, at: new Date().toISOString() });
+      if (!now && was) notes.push({ key: ++sysKey, afterId: lastId, text: `${x.from} 나갔습니다`, on: false, at: new Date().toISOString() });
     }
   }
   if (s.room) sessionCache.set(s.room, { at: Date.now(), list });
